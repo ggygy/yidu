@@ -105,6 +105,14 @@ gh release create v0.x.y target/release/bundle/macos/译读.app.tar.gz target/re
 - 新词第二天到期;每 24 小时(滚动窗口,不依赖时区)最多引入 20 个新词。migration v11:`review_state.introduced_at` + 为既有生词补建状态(立即到期,仍受上限约束)。
 - 不发通知;托盘菜单的待复习数在评分 / 删词后及每 10 分钟刷新。
 
+## macOS 桌面小组件(issue #12)
+
+- 「生词复习」小组件(小 / 中两种尺寸,macOS 12+):待复习数 + 每 30 分钟轮换一个生词(词形 / 音标 / 释义);复习队列为空时展示最近加入的生词。点击打开译读。添加:桌面右键「编辑小组件」→ 搜「译读」。
+- 本体 `widget/YiduWidget.swift`(SwiftUI + WidgetKit),`scripts/build-widget.mjs` 用 swiftc 直接编成通用二进制的 `YiduWidget.appex`(无 Xcode 工程),由 `beforeBuildCommand` 调用,`tauri.macos.conf.json` 的 `bundle.macOS.files` 拷进 `Contents/PlugIns/`。
+- 数据:小组件是沙盒扩展,读不到 SQLite。`src-tauri/src/widget.rs` 把快照写进 App Group 容器 `~/Library/Group Containers/2VS7ZAN44A.com.yidu.desktop/widget.json`(随 `refresh_tray`、加词、启动更新);快照带未来 24h 的到期时间点,小组件自行推算各时刻的待复习数(公式与 `review_count` 同口径,`db.rs` 有对拍测试)。主应用调不了 WidgetKit 的 reload(Swift-only),评分后小组件数字最多滞后到它下次重读快照(约 2 小时一轮)。
+- 签名:扩展必须先带自己的权限签好(`widget/YiduWidget.entitlements`:沙盒 + App Group),tauri 签主应用不带 `--deep`,不会覆盖。CI 因此在构建前自行导入证书到钥匙串(tauri 只在打包阶段临时导入,来不及给扩展签名);主应用也带 App Group 权限(`src-tauri/Entitlements.plist`,macOS 15 起访问 Group 容器需要)。本地无证书时扩展 ad-hoc 签名,系统通常不会在小组件库里列出 —— 要实测请用 CI 签名包。
+- dev 构建不主动创建 Group 容器(没签权限,避免系统隐私弹框),容器已存在时才写快照。
+
 ## 快捷键
 
 全局:⌥T 快捷窗 · ⌥D 划词翻译 · ⌥S 截图翻译 · ⌥R 翻译并替换(均可在 设置 → 快捷窗 改键;后三个可停用)。

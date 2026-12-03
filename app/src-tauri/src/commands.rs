@@ -575,11 +575,13 @@ pub fn vocab_add(
 }
 
 #[tauri::command]
-pub fn vocab_update(state: State<AppState>, id: i64, definition: String, phonetic: String) -> Result<(), String> {
-    state.db.update_vocab(id, &definition, &phonetic).map_err(err)
+pub fn vocab_update(app: tauri::AppHandle, state: State<AppState>, id: i64, definition: String, phonetic: String) -> Result<(), String> {
+    state.db.update_vocab(id, &definition, &phonetic).map_err(err)?;
+    crate::widget::sync(&app); // 小组件展示的释义 / 音标变了
+    Ok(())
 }
 
-/// 生词本删除后托盘的待复习数可能变了
+/// 生词本增删后托盘的待复习数可能变了(refresh_tray 顺带同步桌面小组件)
 fn after_vocab_change(app: &tauri::AppHandle) {
     crate::refresh_tray(app);
 }

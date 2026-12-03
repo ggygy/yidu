@@ -311,6 +311,17 @@ pub struct ReviewCard {
     pub examples: Vec<String>,
 }
 
+/// 桌面小组件的计数部分(见 Db::widget_counts)
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidgetCounts {
+    pub due_now: i64,
+    pub new_due_now: i64,
+    pub new_quota: i64,
+    pub upcoming_old: Vec<i64>,
+    pub upcoming_new: Vec<i64>,
+    pub total: i64,
+}
+
 /// usage_log 一行(一次 HTTP 请求)
 #[derive(Debug, Default, Clone)]
 pub struct UsageRecord {
@@ -826,6 +837,45 @@ impl Db {
         Ok(())
     }
 
+    // ---------- 桌面小组件(widget.rs) ----------
+
+    /// 小组件推算未来待复习数所需的原始量:与 review_count 同口径,外加 (now, now+horizon] 内的到期时间点
+    pub fn widget_counts(&self, now: i64, horizon: i64) -> Result<WidgetCounts> {
+        let conn = self.conn.lock().unwrap();
+        let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, params![now], |r| r.get(0))?) };
+        let old_due = count("SELECT COUNT(*) FROM review_state WHERE introduced_at IS NOT NULL AND due_at <= ?1")?;
+        let new_due = count("SELECT COUNT(*) FROM review_state WHERE introduced_at IS NULL AND due_at <= ?1")?;
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM vocab_entries", [], |r| r.get(0))?;
+        let new_quota = (crate::srs::NEW_PER_DAY - Self::introduced_recently(&conn, now)?).max(0);
+        let upcoming = |introduced: bool| -> Result<Vec<i64>> {
+            let sql = format!(
+                "SELECT due_at FROM review_state WHERE introduced_at IS {} NULL AND due_at > ?1 AND due_at <= ?2
+                 ORDER BY due_at LIMIT 1000",
+                if introduced { "NOT" } else { "" }
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![now, now + horizon], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        };
+        Ok(WidgetCounts {
+            due_now: old_due + new_due.min(new_quota),
+            new_due_now: new_due,
+            new_quota,
+            upcoming_old: upcoming(true)?,
+            upcoming_new: upcoming(false)?,
+            total,
+        })
+    }
+
+    /// 最近加入的生词(词形, 音标, 释义)—— 复习队列为空时小组件展示用
+    pub fn recent_vocab(&self, limit: i64) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT lemma, phonetic, definition FROM vocab_entries ORDER BY created_at DESC, id DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     // ---------- Provider ----------
 
     pub fn upsert_provider(
@@ -1059,6 +1109,43 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 小组件按快照推算的待复习数(widget/YiduWidget.swift `Snapshot.due(at:)` 的同一公式)应与 review_count 一致
+    #[test]
+    fn widget_counts_project_like_review_count() {
+        use crate::srs::{Grade, DAY, NEW_PER_DAY};
+        fn project(c: &WidgetCounts, t: i64) -> i64 {
+            let old_now = c.due_now - c.new_due_now.min(c.new_quota);
+            let old_later = c.upcoming_old.iter().filter(|&&d| d <= t).count() as i64;
+            let new_later = c.upcoming_new.iter().filter(|&&d| d <= t).count() as i64;
+            (old_now + old_later + (c.new_due_now + new_later).min(c.new_quota)).max(0)
+        }
+        let (db, dir) = temp_db("widget");
+        let t0 = now();
+        for i in 0..25 {
+            db.add_vocab(&format!("w{i:02}"), None, "", "def", "manual", None, None).unwrap();
+        }
+        let c = db.widget_counts(t0, DAY + 120).unwrap();
+        assert_eq!((c.due_now, c.total, c.new_quota), (0, 25, NEW_PER_DAY));
+        assert_eq!(c.upcoming_new.len(), 25);
+        assert!(c.upcoming_old.is_empty());
+        let t1 = t0 + DAY + 60;
+        assert_eq!(project(&c, t1), db.review_count(t1).unwrap());
+        // 复习两张(一张 Good、一张 Forgot)后:旧词 10 分钟后回来,新词额度少 2
+        let cards = db.review_due(t1, 2).unwrap();
+        db.review_grade(cards[0].entry_id, Grade::Good, t1).unwrap();
+        db.review_grade(cards[1].entry_id, Grade::Forgot, t1).unwrap();
+        let c = db.widget_counts(t1, DAY).unwrap();
+        assert_eq!(c.due_now, db.review_count(t1).unwrap());
+        assert_eq!(c.upcoming_old, vec![t1 + 600, t1 + DAY]); // Forgot 10 分钟后、Good 1 天后(horizon 含边界)
+        for dt in [0, 300, 700, 3600] {
+            assert_eq!(project(&c, t1 + dt), db.review_count(t1 + dt).unwrap(), "dt={dt}");
+        }
+        // 最近加入的生词:新的在前
+        let recent = db.recent_vocab(3).unwrap();
+        assert_eq!(recent.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["w24", "w23", "w22"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn temp_db(name: &str) -> (Db, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("yidu-test-{name}-{}", std::process::id()));
