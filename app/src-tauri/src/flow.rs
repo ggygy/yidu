@@ -156,9 +156,17 @@ fn model_mime(bytes: &[u8]) -> Option<&'static str> {
 
 async fn recognize_with_model(db: &crate::db::Db, prefs: &crate::commands::PrefsEffective, bytes: &[u8]) -> Result<String> {
     let mime = model_mime(bytes).ok_or_else(|| anyhow!("该图片格式不支持模型识别"))?;
-    let mut row = match prefs.ocr_provider_id.and_then(|id| db.get_provider(id).ok()) {
+    // 识图只能用大模型:没指定时用使用中的那个;使用中的是机翻引擎就找第一个大模型
+    let mut row = match prefs.ocr_provider_id.and_then(|id| db.get_provider(id).ok()).filter(|r| crate::providers::is_llm(&r.kind)) {
         Some(r) => r,
-        None => db.active_provider()?.ok_or_else(|| anyhow!("尚未配置模型"))?,
+        None => match db.active_provider()?.filter(|r| crate::providers::is_llm(&r.kind)) {
+            Some(r) => r,
+            None => db
+                .list_providers(&|_| false)?
+                .into_iter()
+                .find(|r| crate::providers::is_llm(&r.kind))
+                .ok_or_else(|| anyhow!("识图需要一个大模型(翻译引擎不支持识图)"))?,
+        },
     };
     if !prefs.ocr_model.is_empty() {
         row.model = prefs.ocr_model.clone();

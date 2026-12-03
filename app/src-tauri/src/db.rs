@@ -193,7 +193,33 @@ pub fn open_path(path: &std::path::Path) -> Result<Db> {
         ))?;
         conn.pragma_update(None, "user_version", 11)?;
     }
+    if version < 12 {
+        // v12(生词本 / 查词改版):
+        // - forms:收藏时见过的词形(running, ran → 词头 run),复习挖空 / 生词本高亮用
+        // - dict_cache 按 (词, 来源) 缓存:查词卡可切换来源;旧表只是缓存,直接重建
+        conn.execute_batch(
+            "ALTER TABLE vocab_entries ADD COLUMN forms TEXT NOT NULL DEFAULT '';
+             DROP TABLE IF EXISTS dict_cache;
+             CREATE TABLE dict_cache (
+               word TEXT NOT NULL,
+               source TEXT NOT NULL,
+               payload TEXT NOT NULL,
+               fetched_at INTEGER NOT NULL,
+               PRIMARY KEY(word, source)
+             );",
+        )?;
+        conn.pragma_update(None, "user_version", 12)?;
+    }
     Ok(Db { conn: Mutex::new(conn) })
+}
+
+/// forms 逗号串里追加一个词形(去重,最多 12 个)
+fn merge_forms(forms: &str, form: &str) -> String {
+    let mut v: Vec<&str> = forms.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+    if !v.contains(&form) && v.len() < 12 {
+        v.push(form);
+    }
+    v.join(",")
 }
 
 // ---------- 行结构(与前端共享) ----------
@@ -245,6 +271,17 @@ pub struct VocabEntryRow {
     pub source: String,
     pub created_at: i64,
     pub examples: i64,
+    /// 见过的词形(逗号分隔,不含词头本身)
+    pub forms: String,
+    /// 下次复习时间(None = 无复习状态)
+    pub due_at: Option<i64>,
+}
+
+/// 加入生词本的结果:created = 新词;否则是已有词条(只补了例句 / 词形)
+#[derive(Serialize, Clone, Debug)]
+pub struct VocabAdded {
+    pub id: i64,
+    pub created: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -264,6 +301,8 @@ pub struct ProviderRow {
 pub struct ReviewCard {
     pub entry_id: i64,
     pub lemma: String,
+    /// 见过的词形(逗号分隔),例句挖空用
+    pub forms: String,
     pub phonetic: String,
     pub definition: String,
     /// 还没复习过(占用每日新词额度)
@@ -313,6 +352,10 @@ pub struct UsageRow {
     pub cached_tokens: i64,
     /// token 数为按字数估算(服务商没报 usage)
     pub estimated: bool,
+    /// 送译字符数(机翻引擎按字符计费,没有 token)
+    pub chars: i64,
+    /// 机翻引擎的请求(用量页显示字符而非 token)
+    pub engine: bool,
 }
 
 // ---------- 文章 ----------
@@ -545,66 +588,91 @@ impl Db {
 
     // ---------- 词典缓存 ----------
 
-    pub fn get_dict(&self, word: &str) -> Result<Option<String>> {
+    /// 某来源的缓存卡片:(payload, fetched_at)
+    pub fn get_dict(&self, word: &str, source: &str) -> Result<Option<(String, i64)>> {
         let conn = self.conn.lock().unwrap();
         Ok(conn
-            .query_row("SELECT payload FROM dict_cache WHERE word=?1", params![word], |r| r.get(0))
+            .query_row(
+                "SELECT payload, fetched_at FROM dict_cache WHERE word=?1 AND source=?2",
+                params![word, source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?)
     }
 
-    pub fn dict_fetched_at(&self, word: &str) -> Result<Option<i64>> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row("SELECT fetched_at FROM dict_cache WHERE word=?1", params![word], |r| r.get(0))
-            .optional()?)
-    }
-
-    pub fn set_dict(&self, word: &str, card: &crate::dict::DictCard) -> Result<()> {
+    pub fn set_dict(&self, word: &str, source: &str, card: &crate::dict::DictCard) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO dict_cache(word, payload, fetched_at) VALUES(?1,?2,?3)
-             ON CONFLICT(word) DO UPDATE SET payload=?2, fetched_at=?3",
-            params![word, serde_json::to_string(card)?, now()],
+            "INSERT INTO dict_cache(word, source, payload, fetched_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(word, source) DO UPDATE SET payload=?3, fetched_at=?4",
+            params![word, source, serde_json::to_string(card)?, now()],
         )?;
         Ok(())
     }
 
     // ---------- 生词本 ----------
 
+    /// 加入生词本。已有同词头:不覆盖已有释义 / 音标(为空时才补),例句与词形照常追加。
+    /// surface:原文里的词形(与词头不同时记进 forms)
+    #[allow(clippy::too_many_arguments)]
     pub fn add_vocab(
         &self,
         lemma: &str,
+        surface: Option<&str>,
         phonetic: &str,
         definition: &str,
         source: &str,
         sentence: Option<&str>,
         article_id: Option<i64>,
-    ) -> Result<i64> {
+    ) -> Result<VocabAdded> {
         let conn = self.conn.lock().unwrap();
         let t = now();
+        let lemma = lemma.trim().to_lowercase();
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO vocab_entries(lemma, phonetic, definition, source, created_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?5)
-             ON CONFLICT(lemma) DO UPDATE SET phonetic=?2, definition=?3, source=?4, updated_at=?5",
-            params![lemma.trim().to_lowercase(), phonetic, definition, source, t],
-        )?;
-        let id = tx.query_row(
-            "SELECT id FROM vocab_entries WHERE lemma=?1",
-            params![lemma.trim().to_lowercase()],
-            |r| r.get(0),
-        )?;
-        if let Some(s) = sentence.filter(|s| !s.trim().is_empty()) {
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM vocab_examples WHERE entry_id=?1",
-                params![id],
-                |r| r.get(0),
+        let existing: Option<(i64, String)> = tx
+            .query_row("SELECT id, forms FROM vocab_entries WHERE lemma=?1", params![lemma], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let created = existing.is_none();
+        let id = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO vocab_entries(lemma, phonetic, definition, source, created_at, updated_at, forms)
+                     VALUES(?1,?2,?3,?4,?5,?5,'')",
+                    params![lemma, phonetic, definition, source, t],
+                )?;
+                tx.last_insert_rowid()
+            }
+            Some((id, _)) => {
+                tx.execute(
+                    "UPDATE vocab_entries SET
+                       phonetic = CASE WHEN phonetic = '' THEN ?2 ELSE phonetic END,
+                       definition = CASE WHEN definition = '' OR definition = '(无释义)' THEN ?3 ELSE definition END,
+                       source = CASE WHEN definition = '' OR definition = '(无释义)' THEN ?4 ELSE source END,
+                       updated_at = ?5
+                     WHERE id = ?1",
+                    params![id, phonetic, definition, source, t],
+                )?;
+                id
+            }
+        };
+        if let Some(form) = surface.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty() && *s != lemma) {
+            let forms: String = tx.query_row("SELECT forms FROM vocab_entries WHERE id=?1", params![id], |r| r.get(0))?;
+            let merged = merge_forms(&forms, &form);
+            if merged != forms {
+                tx.execute("UPDATE vocab_entries SET forms=?2 WHERE id=?1", params![id, merged])?;
+            }
+        }
+        if let Some(s) = sentence.map(str::trim).filter(|s| !s.is_empty()) {
+            let (count, dup): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(sentence = ?2), 0) FROM vocab_examples WHERE entry_id=?1",
+                params![id, s],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if count < 5 {
-                // 每词条例句累积 ≤5
+            if count < 5 && dup == 0 {
+                // 每词条例句累积 ≤5,同句不重复
                 tx.execute(
                     "INSERT INTO vocab_examples(entry_id, article_id, sentence, created_at) VALUES(?1,?2,?3,?4)",
-                    params![id, article_id, s.trim(), t],
+                    params![id, article_id, s, t],
                 )?;
             }
         }
@@ -614,7 +682,17 @@ impl Db {
             params![id, crate::srs::State::fresh(t).due_at, crate::srs::DEFAULT_EASE],
         )?;
         tx.commit()?;
-        Ok(id)
+        Ok(VocabAdded { id, created })
+    }
+
+    /// 生词本里手动改释义 / 音标
+    pub fn update_vocab(&self, id: i64, definition: &str, phonetic: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE vocab_entries SET definition=?2, phonetic=?3, source=CASE WHEN definition=?2 THEN source ELSE 'manual' END, updated_at=?4 WHERE id=?1",
+            params![id, definition.trim(), phonetic.trim(), now()],
+        )?;
+        Ok(())
     }
 
     // ---------- 生词复习(srs.rs 调度) ----------
@@ -651,13 +729,13 @@ impl Db {
         let quota = (crate::srs::NEW_PER_DAY - Self::introduced_recently(&conn, now)?).max(0);
         let mut stmt = conn.prepare(
             "SELECT * FROM (
-                SELECT v.id, v.lemma, v.phonetic, v.definition, 0 AS is_new, r.due_at, r.interval_days
+                SELECT v.id, v.lemma, v.phonetic, v.definition, 0 AS is_new, r.due_at, r.interval_days, v.forms
                 FROM review_state r JOIN vocab_entries v ON v.id = r.entry_id
                 WHERE r.introduced_at IS NOT NULL AND r.due_at <= ?1
                 ORDER BY r.due_at LIMIT ?2)
              UNION ALL
              SELECT * FROM (
-                SELECT v.id, v.lemma, v.phonetic, v.definition, 1 AS is_new, r.due_at, r.interval_days
+                SELECT v.id, v.lemma, v.phonetic, v.definition, 1 AS is_new, r.due_at, r.interval_days, v.forms
                 FROM review_state r JOIN vocab_entries v ON v.id = r.entry_id
                 WHERE r.introduced_at IS NULL AND r.due_at <= ?1
                 ORDER BY r.due_at, v.id LIMIT ?3)
@@ -668,6 +746,7 @@ impl Db {
                 Ok(ReviewCard {
                     entry_id: r.get(0)?,
                     lemma: r.get(1)?,
+                    forms: r.get(7)?,
                     phonetic: r.get(2)?,
                     definition: r.get(3)?,
                     is_new: r.get::<_, i64>(4)? != 0,
@@ -705,8 +784,10 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT v.id, v.lemma, v.phonetic, v.definition, v.source, v.created_at,
-                    (SELECT COUNT(*) FROM vocab_examples e WHERE e.entry_id = v.id)
-             FROM vocab_entries v ORDER BY v.created_at DESC",
+                    (SELECT COUNT(*) FROM vocab_examples e WHERE e.entry_id = v.id),
+                    v.forms, r.due_at
+             FROM vocab_entries v LEFT JOIN review_state r ON r.entry_id = v.id
+             ORDER BY v.created_at DESC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -718,6 +799,8 @@ impl Db {
                     source: r.get(4)?,
                     created_at: r.get(5)?,
                     examples: r.get(6)?,
+                    forms: r.get(7)?,
+                    due_at: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -930,7 +1013,8 @@ impl Db {
     pub fn usage_recent(&self, n: i64) -> Result<Vec<UsageRow>> {
         let conn = self.conn.lock().unwrap();
         let mut st = conn.prepare(
-            "SELECT u.created_at, u.model, COALESCE(p.name, ''), u.ttft_ms, u.latency_ms, u.prompt_tokens, u.completion_tokens, u.reasoning_tokens, u.cached_tokens, u.usage_estimated
+            "SELECT u.created_at, u.model, COALESCE(p.name, ''), u.ttft_ms, u.latency_ms, u.prompt_tokens, u.completion_tokens, u.reasoning_tokens, u.cached_tokens, u.usage_estimated,
+                    u.batch_chars, COALESCE(p.kind IN ('microsoft', 'google', 'deepl'), 0)
              FROM usage_log u LEFT JOIN providers p ON p.id = u.provider_id
              WHERE u.kind='translate' ORDER BY u.id DESC LIMIT ?1",
         )?;
@@ -946,6 +1030,8 @@ impl Db {
                 reasoning_tokens: r.get(7)?,
                 cached_tokens: r.get(8)?,
                 estimated: r.get(9)?,
+                chars: r.get(10)?,
+                engine: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -988,7 +1074,7 @@ mod tests {
         let (db, dir) = temp_db("review");
         let t0 = now();
         for i in 0..25 {
-            db.add_vocab(&format!("word{i:02}"), "", "def", "manual", if i == 0 { Some("An example with word00.") } else { None }, None).unwrap();
+            db.add_vocab(&format!("word{i:02}"), None, "", "def", "manual", if i == 0 { Some("An example with word00.") } else { None }, None).unwrap();
         }
         // 刚加入:第二天才到期
         assert_eq!(db.review_count(t0).unwrap(), 0);
@@ -1018,7 +1104,8 @@ mod tests {
         assert!(!due[0].is_new); // 旧词排前
         // limit 生效;重复收藏不重置进度;删除连带清状态
         assert_eq!(db.review_due(t2, 5).unwrap().len(), 5);
-        db.add_vocab("word00", "", "def2", "manual", None, None).unwrap();
+        let again = db.add_vocab("word00", Some("Word00s"), "", "def2", "manual", Some("An example with word00."), None).unwrap();
+        assert!(!again.created);
         assert!(db.review_due(t2, 100).unwrap().iter().any(|c| c.lemma == "word00" && !c.is_new));
         let n = db.review_count(t2).unwrap();
         db.delete_vocab(due[0].entry_id).unwrap();
@@ -1037,6 +1124,40 @@ mod tests {
         let cards = db.review_due(now() + 1, 10).unwrap();
         assert_eq!(cards.len(), 1);
         assert!(cards[0].is_new && cards[0].lemma == "legacy");
+    }
+
+    #[test]
+    fn add_vocab_merges_instead_of_overwriting() {
+        let (db, _dir) = temp_db("vocab-merge");
+        let a = db.add_vocab("Run", Some("running"), "rʌn", "v. 跑", "youdao", Some("She was running late."), None).unwrap();
+        assert!(a.created);
+        // 再收藏:不覆盖释义 / 音标 / 来源,追加新例句与新词形,同句不重复
+        let b = db.add_vocab("run", Some("ran"), "", "模型释义", "model", Some("He ran home."), None).unwrap();
+        assert_eq!((b.id, b.created), (a.id, false));
+        db.add_vocab("run", Some("ran"), "", "x", "model", Some("He ran home."), None).unwrap();
+        let row = db.vocab_list().unwrap().into_iter().find(|v| v.id == a.id).unwrap();
+        assert_eq!((row.definition.as_str(), row.phonetic.as_str(), row.source.as_str()), ("v. 跑", "rʌn", "youdao"));
+        assert_eq!(row.forms, "running,ran");
+        assert_eq!(row.examples, 2);
+        assert!(row.due_at.is_some());
+        // 原先没有释义 → 补上
+        let c = db.add_vocab("zzx", None, "", "", "manual", None, None).unwrap();
+        db.add_vocab("zzx", None, "", "n. 某物", "bing", None, None).unwrap();
+        let row = db.vocab_list().unwrap().into_iter().find(|v| v.id == c.id).unwrap();
+        assert_eq!((row.definition.as_str(), row.source.as_str()), ("n. 某物", "bing"));
+        // 手动改释义 → 来源记为 manual
+        db.update_vocab(a.id, "v. 奔跑;经营", "rʌn").unwrap();
+        let row = db.vocab_list().unwrap().into_iter().find(|v| v.id == a.id).unwrap();
+        assert_eq!((row.definition.as_str(), row.source.as_str()), ("v. 奔跑;经营", "manual"));
+    }
+
+    #[test]
+    fn dict_cache_is_keyed_by_source() {
+        let (db, _dir) = temp_db("dict-cache");
+        let card = crate::dict::DictCard { source: "youdao".into(), ..Default::default() };
+        db.set_dict("take", "youdao", &card).unwrap();
+        assert!(db.get_dict("take", "youdao").unwrap().is_some());
+        assert!(db.get_dict("take", "bing").unwrap().is_none());
     }
 
     #[test]
@@ -1109,7 +1230,7 @@ mod tests {
         {
             let conn = db.conn.lock().unwrap();
             let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11);
+            assert_eq!(v, 12);
             let row: (Option<i64>, Option<i64>, Option<i64>, i64, i64, i64) = conn
                 .query_row(
                     "SELECT ttft_ms, first_block_ms, first_byte_ms, reasoning_tokens, batch_blocks, batch_chars FROM usage_log",

@@ -4,6 +4,35 @@ import type { Provider, ProviderForm, TestResult } from "./types";
 
 export type Preset = { kind: string; base_url: string; model: string; hint: string };
 
+/** 机器翻译引擎预设(model 字段 = 接入方式);见 Rust mt/mod.rs */
+export const MT_PRESETS: Record<string, Preset> = {
+  "微软翻译(Bing)": { kind: "microsoft", base_url: "", model: "free", hint: "免密钥 · 部分网络不可用" },
+  "Google 翻译": { kind: "google", base_url: "", model: "free", hint: "免密钥 · 可能需代理" },
+  DeepL: { kind: "deepl", base_url: "", model: "api", hint: "API 密钥(免费版每月 50 万字符)" },
+};
+
+/** 各引擎可选的接入方式 */
+export const MT_MODES: Record<string, readonly (readonly [string, string])[]> = {
+  microsoft: [["free", "免密钥"], ["api", "Azure 密钥"]],
+  google: [["free", "免密钥"], ["api", "Cloud 密钥"]],
+  deepl: [["api", "官方 API"], ["deeplx", "DeepLX"]],
+};
+
+/** 列表里「模型」位置显示的文字:机翻引擎显示接入方式 */
+export function modelLabel(p: { kind: string; model: string }): string {
+  if (["microsoft", "google", "deepl"].includes(p.kind)) return MT_MODES[p.kind]?.find(([v]) => v === p.model)?.[1] ?? p.model;
+  return p.model;
+}
+
+export const MT_MODE_HINT: Record<string, string> = {
+  "microsoft:free": "使用 Edge 浏览器内置翻译的公开接口,无需注册;非官方授权接口,部分网络下会被拒绝(测试失败时改用 Azure 密钥或其他引擎)。",
+  "microsoft:api": "Azure Translator 官方 API:填资源密钥;资源不在 global 区域时填区域(如 eastasia)。每月 200 万字符免费额度。",
+  "google:free": "Google 翻译网页接口,无需密钥,保留加粗 / 链接等格式;能否连通取决于网络,连不上时开启系统代理。",
+  "google:api": "Google Cloud Translation v2:填 API 密钥(需开通计费)。",
+  "deepl:api": "DeepL 官方 API:免费版密钥以 :fx 结尾(每月 50 万字符),会自动走 api-free.deepl.com。",
+  "deepl:deeplx": "自建 DeepLX 兼容服务:地址填完整的 …/translate;如有访问令牌填在密钥里。",
+};
+
 // 预设(2026-11;模型以拉取到的 /models 为准,这里只是首个默认值)
 export const PRESETS: Record<string, Preset> = {
   DeepSeek: { kind: "openai_compatible", base_url: "https://api.deepseek.com", model: "deepseek-v4-flash", hint: "api.deepseek.com" },

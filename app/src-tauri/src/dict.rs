@@ -1,6 +1,8 @@
-// 免费词典查词链(工单 13 实测定案):有道 jsonapi → dictionaryapi.dev → Provider 兜底。
-// 缓存策略:payload 存归一化卡片(1~3KB);正常命中永不过期;source:"miss" 负缓存 24h。
+// 查词链(工单 13 实测定案,v0.7 改为可配置来源):按 prefs.dict_sources 顺序逐级查,
+// 默认 有道 jsonapi → dictionaryapi.dev → 模型兜底;查词卡也可指定单一来源重查。
+// 缓存:按 (词, 来源) 存归一化卡片(1~3KB);词典命中永不过期,模型 / 机翻 7 天,未收录负缓存 24h。
 // 任何一级网络错误都视为该级 miss,直落下一级,不向用户抛词典网络错误。
+// 词形还原(lemma.rs):有道义项自带「（run 的现在分词）」→ 默认展示词头卡;未收录时按规则候选再查。
 use crate::db::{Db, ProviderRow};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -8,8 +10,12 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const MISS_TTL_SECS: i64 = 24 * 3600;
+/// 模型 / 机翻给出的卡片不是权威词典:7 天后重查(网络抖动时落到模型的结果不应永久钉住)
+const SOFT_TTL_SECS: i64 = 7 * 24 * 3600;
+/// 未收录时最多再查几个词形候选
+const MAX_LEMMA_TRIES: usize = 3;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Sense {
@@ -26,7 +32,19 @@ pub struct Example {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct DictCard {
     pub schema_version: u32,
-    pub source: String, // youdao | dictapi | model | miss
+    pub source: String, // youdao | bing | dictapi | mt | model | miss
+    /// 这张卡对应的词头(词形还原后可能与点击的词不同)
+    #[serde(default)]
+    pub word: String,
+    /// 点击的原词形(与 word 不同时才有,如 running → word=run)
+    #[serde(default)]
+    pub surface: String,
+    /// 卡片仍是原词形、但词典表明它是某词的变形:建议的词头(查词卡上给「原形」入口)
+    #[serde(default)]
+    pub lemma_hint: String,
+    /// 机器翻译给出的一句译文(mt 来源 / 补充)
+    #[serde(default)]
+    pub mt: String,
     pub phonetic_us: String,
     pub phonetic_uk: String,
     pub senses: Vec<Sense>,
@@ -39,9 +57,20 @@ impl DictCard {
     fn miss() -> Self {
         DictCard { schema_version: SCHEMA_VERSION, source: "miss".into(), ..Default::default() }
     }
-    fn is_miss(&self) -> bool {
+    pub fn is_miss(&self) -> bool {
         self.source == "miss"
     }
+    /// 权威词典来源(命中永不过期;词形还原只认这些来源的命中)
+    pub fn is_dictionary(&self) -> bool {
+        matches!(self.source.as_str(), "youdao" | "bing" | "dictapi")
+    }
+}
+
+/// 发音地址(有道 dictvoice;词组含空格等需转义)
+pub fn audio_url(word: &str) -> String {
+    reqwest::Url::parse_with_params("https://dict.youdao.com/dictvoice", &[("type", "0"), ("audio", word)])
+        .map(|u| u.to_string())
+        .unwrap_or_default()
 }
 
 fn client() -> &'static reqwest::Client {
@@ -81,7 +110,7 @@ async fn youdao(word: &str) -> Result<Option<DictCard>> {
         .send()
         .await?;
     if !resp.status().is_success() {
-        return Ok(None);
+        anyhow::bail!("有道 HTTP {}", resp.status()); // 有道未收录也回 200 空壳,非 200 都是服务异常
     }
     let v: serde_json::Value = resp.json().await?;
     Ok(parse_youdao(&v, word))
@@ -129,7 +158,7 @@ fn parse_youdao(v: &serde_json::Value, word: &str) -> Option<DictCard> {
     if card.senses.is_empty() && card.web_trans.is_empty() {
         return None; // 未收录(149B 空壳 / isHasSimpleDict=0)
     }
-    card.audio = format!("https://dict.youdao.com/dictvoice?type=0&audio={word}");
+    card.audio = audio_url(word);
     Some(card)
 }
 
@@ -148,12 +177,14 @@ fn split_pos(s: &str) -> (&str, &str) {
 
 async fn dictapi(word: &str) -> Result<Option<DictCard>> {
     let _permit = gate().acquire().await?;
-    let resp = client()
-        .get(format!("https://api.dictionaryapi.dev/api/v2/entries/en/{word}"))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
+    let mut url = reqwest::Url::parse("https://api.dictionaryapi.dev/api/v2/entries/en/")?;
+    url.path_segments_mut().map_err(|_| anyhow::anyhow!("bad url"))?.pop_if_empty().push(word);
+    let resp = client().get(url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None); // 404 = 未收录
+    }
+    if !resp.status().is_success() {
+        anyhow::bail!("dictionaryapi HTTP {}", resp.status());
     }
     let v: serde_json::Value = resp.json().await?;
     Ok(parse_dictapi(&v))
@@ -178,7 +209,7 @@ fn parse_dictapi(v: &serde_json::Value) -> Option<DictCard> {
         }
     }
     if card.audio.is_empty() {
-        card.audio = format!("https://dict.youdao.com/dictvoice?type=0&audio={word}");
+        card.audio = audio_url(word);
     }
     if let Some(ms) = first.get("meanings").and_then(|m| m.as_array()) {
         for m in ms.iter().take(6) {
@@ -204,19 +235,159 @@ fn parse_dictapi(v: &serde_json::Value) -> Option<DictCard> {
     Some(card)
 }
 
+// ---------- 必应词典(cn.bing.com,国内直连) ----------
+// 必应词典网页(research/14 §2.2 实测):v6 JSON 接口已下线(403 Disabled),改抓 /dict/search 页面的 .qdef 区块。
+// 固定带 setlang=zh-hans(标签才是中文);命中 = 有 .qdef,未收录 = 只有 .no_results,两者都没有 = 改版 → 报错不缓存。
+
+const BING_URL: &str = "https://cn.bing.com/dict/search";
+
+async fn bing(word: &str) -> Result<Option<DictCard>> {
+    let _permit = gate().acquire().await?;
+    let resp = client()
+        .get(BING_URL)
+        .query(&[("q", word), ("mkt", "zh-cn"), ("setlang", "zh-hans")])
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("必应词典 HTTP {}", resp.status());
+    }
+    parse_bing_html(&resp.text().await?)
+}
+
+fn html_text(s: &str) -> String {
+    static TAG: OnceLock<regex::Regex> = OnceLock::new();
+    let tag = TAG.get_or_init(|| regex::Regex::new(r"<[^>]*>").expect("内置正则"));
+    tag.replace_all(s, "")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
+}
+
+fn bing_re(i: usize) -> &'static regex::Regex {
+    static R: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    &R.get_or_init(|| {
+        [
+            r#"id="headword"[^>]*>\s*<h1>\s*<strong>([^<]*)</strong>"#,
+            r#"class="hd_prUS[^"]*">([^<]*)<"#,
+            r#"class="hd_pr(?:\s[^"]*)?">([^<]*)<"#,
+            r#"<a [^>]*id="bigaud_us"[^>]*>"#,
+            r#"data-mp3link="([^"]+)""#,
+            r#"(?s)<li>\s*<span class="pos( web)?">([^<]*)</span>(.*?)</li>"#,
+            r"\[([^\]]*)\]",
+        ]
+        .iter()
+        .map(|p| regex::Regex::new(p).expect("内置正则"))
+        .collect()
+    })[i]
+}
+
+/// Ok(None) = 未收录;Err = 页面结构认不出(改版 / 被拦截),不写负缓存
+fn parse_bing_html(html: &str) -> Result<Option<DictCard>> {
+    let Some(start) = html.find(r#"class="qdef""#) else {
+        if html.contains(r#"class="no_results""#) {
+            return Ok(None);
+        }
+        anyhow::bail!("必应词典页面结构无法识别");
+    };
+    let q = &html[start..];
+    let mut card = DictCard { schema_version: SCHEMA_VERSION, source: "bing".into(), ..Default::default() };
+    card.word = bing_re(0).captures(q).map(|c| html_text(&c[1])).unwrap_or_default();
+    let ipa = |i: usize| {
+        bing_re(i)
+            .captures(q)
+            .and_then(|c| bing_re(6).captures(&html_text(&c[1])).map(|m| m[1].trim().to_string()))
+            .unwrap_or_default()
+    };
+    card.phonetic_us = ipa(1);
+    card.phonetic_uk = ipa(2);
+    if let Some(a) = bing_re(3).find(q).and_then(|t| bing_re(4).captures(t.as_str()).map(|c| c[1].replace("&amp;", "&"))) {
+        card.audio = format!("https://cn.bing.com{a}");
+    }
+    // 义项列表 = .qdef 里第一个 <ul>
+    let senses = q.find("<ul>").and_then(|u| q[u..].find("</ul>").map(|e| &q[u..u + e])).unwrap_or("");
+    for c in bing_re(5).captures_iter(senses) {
+        let text = html_text(&c[3]);
+        if text.is_empty() {
+            continue;
+        }
+        if c.get(1).is_some() {
+            card.web_trans.extend(text.split('；').map(str::trim).filter(|t| !t.is_empty()).map(String::from).take(5));
+        } else {
+            card.senses.push(Sense { pos: html_text(&c[2]).trim_end_matches('.').to_string(), gloss: text });
+        }
+    }
+    if card.senses.is_empty() && card.web_trans.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(card))
+}
+
+// ---------- 机器翻译(微软 / Google / DeepL) ----------
+// 用使用中的机翻引擎;使用中的是大模型就找已配置的第一个机翻引擎;都没有就用免密钥的微软翻译。
+
+async fn mt_lookup(db: &Db, word: &str, native: &str) -> Result<Option<DictCard>> {
+    let rows = db.list_providers(&|_| false).unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r.is_active && crate::mt::is_mt(&r.kind))
+        .or_else(|| rows.iter().find(|r| crate::mt::is_mt(&r.kind)))
+        .cloned();
+    let engine: Box<dyn crate::mt::MtEngine> = match row {
+        Some(r) => tauri::async_runtime::spawn_blocking(move || crate::mt::build(&r)).await.map_err(|e| anyhow::anyhow!("{e}"))??,
+        None => Box::new(crate::mt::microsoft::Microsoft::new("free", "", None, String::new())),
+    };
+    let mut card = match engine.lookup_word(word, native).await? {
+        Some(c) => c,
+        None => return Ok(None),
+    };
+    card.schema_version = SCHEMA_VERSION;
+    card.source = "mt".into();
+    card.audio = audio_url(word);
+    Ok(Some(card))
+}
+
 // ---------- Provider 兜底 ----------
 
-async fn provider_fallback(word: &str, row: &ProviderRow) -> Result<Option<DictCard>> {
+fn native_name(code: &str) -> &'static str {
+    match code {
+        "en" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "ru" => "Russian",
+        _ => "Simplified Chinese",
+    }
+}
+
+async fn provider_fallback(word: &str, row: &ProviderRow, native: &str) -> Result<Option<DictCard>> {
     let provider = crate::providers::build(row)?;
-    let system = "你是英汉词典。用户给一个英文单词,你输出一个 JSON 对象(不要输出其他任何文字):\
+    let system: String = if native == "zh" {
+        "你是英汉词典。用户给一个英文单词,你输出一个 JSON 对象(不要输出其他任何文字):\
                   {\"phonetic_us\":\"美式音标\",\"phonetic_uk\":\"英式音标\",\
                   \"senses\":[{\"pos\":\"词性缩写\",\"gloss\":\"中文释义\"}](最多4条),\
-                  \"examples\":[{\"en\":\"英文例句\",\"zh\":\"中文翻译\"}](最多2条)}";
+                  \"examples\":[{\"en\":\"英文例句\",\"zh\":\"中文翻译\"}](最多2条)}"
+            .to_string()
+    } else {
+        let lang = native_name(native);
+        format!(
+            "You are an English dictionary for {lang} speakers. Given one English word, output only a JSON object: \
+             {{\"phonetic_us\":\"US IPA\",\"phonetic_uk\":\"UK IPA\",\"senses\":[{{\"pos\":\"part of speech abbreviation\",\"gloss\":\"meaning in {lang}\"}}] (at most 4), \
+             \"examples\":[{{\"en\":\"English example\",\"zh\":\"its {lang} translation\"}}] (at most 2)}}"
+        )
+    };
     let user = word.to_string();
     // 非流式:收集全部 delta 拼接
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = tauri::async_runtime::spawn(async move {
-        provider.stream_chat(system, &[], &user, tx, std::sync::Arc::new(|| false)).await
+        provider.stream_chat(&system, &[], &user, tx, std::sync::Arc::new(|| false)).await
     });
     let mut raw = String::new();
     while let Some(p) = rx.recv().await {
@@ -247,7 +418,7 @@ async fn provider_fallback(word: &str, row: &ProviderRow) -> Result<Option<DictC
             }
         }
         if !card.senses.is_empty() {
-            card.audio = format!("https://dict.youdao.com/dictvoice?type=0&audio={word}");
+            card.audio = audio_url(word);
             return Ok(Some(card));
         }
     }
@@ -283,19 +454,30 @@ mod integration {
     #[tokio::test]
     #[ignore = "需要网络,显式跑"]
     async fn real_youdao_hit() {
-        let card = lookup(&test_db(), "hydration").await.unwrap();
+        let card = lookup(&test_db(), "hydration", None, false).await.unwrap();
         assert_ne!(card.source, "miss", "hydration 应被有道/词典命中,得到 {:?}", card.source);
         assert!(!card.senses.is_empty() || !card.web_trans.is_empty());
         // 二次查询应命中缓存(来源不变)
-        let again = lookup(&test_db(), "hydration").await.unwrap();
+        let again = lookup(&test_db(), "hydration", None, false).await.unwrap();
         assert_eq!(card.source, again.source);
+    }
+
+    /// 真网络:必应词典与免密钥微软翻译(M0 实测前的接口形状以此校验)
+    #[tokio::test]
+    #[ignore = "需要网络,显式跑"]
+    async fn real_bing_and_mt() {
+        let db = test_db();
+        let b = query_source(&db, "take", "bing", "zh").await;
+        assert!(b.is_some_and(|c| !c.senses.is_empty()), "必应词典应命中 take");
+        let m = query_source(&db, "run", "mt", "zh").await;
+        assert!(m.is_some_and(|c| !c.senses.is_empty() || !c.mt.is_empty()), "微软翻译应给出 run 的译法");
     }
 
     /// 真网络:生僻词 webview → 有道 web_trans 回落
     #[tokio::test]
     #[ignore = "需要网络,显式跑"]
     async fn real_webview_web_trans() {
-        let card = lookup(&test_db(), "webview").await.unwrap();
+        let card = lookup(&test_db(), "webview", None, false).await.unwrap();
         assert!(
             card.source == "youdao" || card.source == "dictapi" || card.source == "model",
             "webview 应命中某级(实际 {})", card.source
@@ -305,54 +487,143 @@ mod integration {
 
 // ---------- 链路编排 ----------
 
-pub async fn lookup(db: &Db, word: &str) -> Result<DictCard> {
-    let word = word.trim().to_lowercase();
-    if word.is_empty() {
-        return Ok(DictCard::miss());
+/// 全部来源(设置页可排序 / 勾选);bing / mt 在对应实现接入后生效
+pub const ALL_SOURCES: &[&str] = &["youdao", "bing", "dictapi", "mt", "model"];
+pub const DEFAULT_SOURCES: &str = "youdao,bing,dictapi,mt,model";
+
+/// 用户配置的来源顺序(app_state.dict_sources;兼容旧开关 dict_fallback=0 → 去掉 model)
+pub fn configured_sources(db: &Db) -> Vec<String> {
+    let raw = db.get_state("dict_sources").ok().flatten();
+    let mut v: Vec<String> = raw
+        .as_deref()
+        .unwrap_or(DEFAULT_SOURCES)
+        .split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| ALL_SOURCES.contains(&x.as_str()))
+        .collect();
+    if raw.is_none() && db.get_state("dict_fallback").ok().flatten().as_deref() == Some("0") {
+        v.retain(|x| x != "model");
     }
-    // 1. 缓存
-    if let Ok(Some(payload)) = db.get_dict(&word) {
+    v
+}
+
+/// 来源能否服务当前母语:有道 / 必应中文站只出中文释义
+fn serves_native(source: &str, native: &str) -> bool {
+    match source {
+        "youdao" | "bing" => native == "zh",
+        _ => true,
+    }
+}
+
+/// 单一来源查一次(先缓存,后网络);None = 该来源没有结果(含网络错误)
+async fn query_source(db: &Db, word: &str, source: &str, native: &str) -> Option<DictCard> {
+    // 模型 / 机翻的释义语言跟着母语走:母语不是中文时缓存键带上语言,改母语后不会读到旧语言的卡
+    let key = if native == "zh" || !matches!(source, "mt" | "model") { source.to_string() } else { format!("{source}:{native}") };
+    let source_key = key.as_str();
+    if let Ok(Some((payload, fetched))) = db.get_dict(word, source_key) {
         if let Ok(card) = serde_json::from_str::<DictCard>(&payload) {
             if card.schema_version == SCHEMA_VERSION {
-                if !card.is_miss() {
-                    return Ok(card);
-                }
-                if let Ok(Some(t)) = db.dict_fetched_at(&word) {
-                    if crate::db::now() - t < MISS_TTL_SECS {
-                        return Ok(card);
-                    }
+                let age = crate::db::now() - fetched;
+                let fresh = if card.is_miss() { age < MISS_TTL_SECS } else if card.is_dictionary() { true } else { age < SOFT_TTL_SECS };
+                if fresh {
+                    return (!card.is_miss()).then_some(card);
                 }
             }
         }
     }
-    // 2/3. 免费词典
-    if let Ok(Some(card)) = youdao(&word).await {
-        let _ = db.set_dict(&word, &card);
-        return Ok(card);
+    // Err = 网络 / 服务错误:不写负缓存(离线时不能把词钉成「未收录」24h);Ok(None) = 该来源确实没有
+    let got: Result<Option<DictCard>> = match source {
+        "youdao" => youdao(word).await,
+        "bing" => bing(word).await,
+        "dictapi" => dictapi(word).await,
+        "mt" => mt_lookup(db, word, native).await,
+        "model" => match llm_row(db) {
+            Some(row) => provider_fallback(word, &row, native).await,
+            None => return None, // 没有可用的模型:不写负缓存(配好模型后应能立即查)
+        },
+        _ => return None,
+    };
+    match got {
+        Ok(Some(mut card)) => {
+            card.word = word.to_string();
+            let _ = db.set_dict(word, source_key, &card);
+            Some(card)
+        }
+        Ok(None) => {
+            let _ = db.set_dict(word, source_key, &DictCard::miss());
+            None
+        }
+        Err(_) => None,
     }
-    if let Ok(Some(card)) = dictapi(&word).await {
-        let _ = db.set_dict(&word, &card);
-        return Ok(card);
-    }
-    // 4. Provider 兜底(可关)
-    let prefs_fallback = db
-        .get_state("dict_fallback")
-        .ok()
-        .flatten()
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    if prefs_fallback {
-        if let Ok(Some(row)) = db.active_provider() {
-            if let Ok(Some(card)) = provider_fallback(&word, &row).await {
-                let _ = db.set_dict(&word, &card);
-                return Ok(card);
-            }
+}
+
+/// 模型兜底用的 Provider:当前使用中的是大模型就用它(机翻引擎不能出词典结构)
+fn llm_row(db: &Db) -> Option<ProviderRow> {
+    db.active_provider().ok().flatten().filter(|r| crate::providers::is_llm(&r.kind))
+}
+
+/// 按来源链查;allow_soft=false 时跳过模型 / 机翻(词形候选确认只认词典)
+async fn query_chain(db: &Db, word: &str, sources: &[String], native: &str, allow_soft: bool) -> DictCard {
+    for src in sources {
+        if !serves_native(src, native) || (!allow_soft && matches!(src.as_str(), "model" | "mt")) {
+            continue;
+        }
+        if let Some(card) = query_source(db, word, src, native).await {
+            return card;
         }
     }
-    // 5. 未收录(负缓存 24h)
-    let miss = DictCard::miss();
-    let _ = db.set_dict(&word, &miss);
-    Ok(miss)
+    DictCard { word: word.to_string(), ..DictCard::miss() }
+}
+
+fn normalize(word: &str) -> String {
+    word.trim().replace('’', "'").to_lowercase()
+}
+
+/// 查词入口。
+/// - source:None = 按配置的来源链;Some = 只查该来源(查词卡上切换来源)
+/// - exact:true = 不做词形还原(用户在卡上点了「按原词形查」)
+pub async fn lookup(db: &Db, word: &str, source: Option<&str>, exact: bool) -> Result<DictCard> {
+    let surface = normalize(word);
+    if surface.is_empty() {
+        return Ok(DictCard::miss());
+    }
+    let native = crate::commands::load_prefs(db)
+        .map(|p| crate::commands::effective_prefs(&p).native_lang)
+        .unwrap_or_else(|_| "zh".into());
+    let sources: Vec<String> = match source {
+        Some(s) => vec![s.to_string()],
+        None => configured_sources(db),
+    };
+    let mut card = query_chain(db, &surface, &sources, &native, true).await;
+    if exact || surface.contains(' ') {
+        return Ok(card);
+    }
+
+    // 1. 词典义项自己说明是某词的变形(有道「（go 的过去式）」)
+    let glosses: Vec<&str> = card.senses.iter().map(|s| s.gloss.as_str()).collect();
+    if let Some((lemma, dominant)) = crate::lemma::lemma_from_senses(&surface, &glosses) {
+        if dominant {
+            let lc = query_chain(db, &lemma, &sources, &native, false).await;
+            if !lc.is_miss() {
+                return Ok(DictCard { surface: surface.clone(), ..lc });
+            }
+        }
+        card.lemma_hint = lemma;
+        return Ok(card);
+    }
+    // 2. 词典没收录(或只有模型 / 机翻的猜测):按不规则表 + 后缀规则的候选再查词典
+    if !card.is_dictionary() {
+        for cand in crate::lemma::candidates(&surface).into_iter().take(MAX_LEMMA_TRIES) {
+            let lc = query_chain(db, &cand, &sources, &native, false).await;
+            if lc.is_dictionary() {
+                return Ok(DictCard { surface: surface.clone(), ..lc });
+            }
+        }
+    } else if let Some(l) = crate::lemma::irregular_lemma(&surface) {
+        // 3. 词典有这个词形本身(left / found 也是独立的词):只给「原形」入口,不替用户切换
+        card.lemma_hint = l;
+    }
+    Ok(card)
 }
 
 // ---------- 单测:解析器 ----------
@@ -411,6 +682,36 @@ mod tests {
         assert_eq!(card.phonetic_us, "həˈləʊ");
         assert_eq!(card.senses[0].pos, "interjection");
         assert_eq!(card.examples[0].en, "Hello there!");
+    }
+
+    #[test]
+    fn bing_html_parse() {
+        // 实测页面的 .qdef 片段(research/14-fixtures)
+        let card = parse_bing_html(include_str!("fixtures/bing/running.html")).unwrap().unwrap();
+        assert_eq!((card.source.as_str(), card.word.as_str()), ("bing", "running"));
+        assert_eq!((card.phonetic_us.as_str(), card.phonetic_uk.as_str()), ("ˈrʌnɪŋ", "'rʌnɪŋ"));
+        assert!(card.audio.starts_with("https://cn.bing.com/dict/mediamp3?blob=audio%2Ftom%2F"));
+        let pos: Vec<&str> = card.senses.iter().map(|s| s.pos.as_str()).collect();
+        assert_eq!(pos, ["n", "adj", "v"]);
+        assert_eq!(card.senses[0].gloss, "跑；管理；操作；操纵");
+        assert_eq!(card.senses[2].gloss, "“run”的现在分词");
+        assert_eq!(card.web_trans, ["运行", "跑步", "奔跑"]);
+
+        let went = parse_bing_html(include_str!("fixtures/bing/went.html")).unwrap().unwrap();
+        let glosses: Vec<&str> = went.senses.iter().map(|s| s.gloss.as_str()).collect();
+        assert_eq!(crate::lemma::lemma_from_senses("went", &glosses), Some(("go".to_string(), true)));
+
+        let phrase = parse_bing_html(include_str!("fixtures/bing/look_up.html")).unwrap().unwrap();
+        assert_eq!((phrase.word.as_str(), phrase.phonetic_us.as_str()), ("look up", ""));
+        assert_eq!(phrase.senses[0].gloss, "查找；查阅；探望；看望");
+
+        let web = parse_bing_html(include_str!("fixtures/bing/webview.html")).unwrap().unwrap();
+        assert!(web.senses.is_empty() && web.audio.is_empty());
+        assert_eq!(web.web_trans, ["网页", "网络视图", "网页视图"]);
+
+        assert!(parse_bing_html(include_str!("fixtures/bing/take.html")).unwrap().is_some());
+        assert!(parse_bing_html(include_str!("fixtures/bing/miss_zzxqvbn.html")).unwrap().is_none());
+        assert!(parse_bing_html("<html>captcha</html>").is_err());
     }
 
     #[test]

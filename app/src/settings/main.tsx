@@ -13,6 +13,7 @@ import { SCALE_MAX, SCALE_MIN, stepScale } from "../reader";
 import { estimateCost } from "../metrics";
 import { Group, Row, Segmented, Toggle, fmtTokens, prettyAccel } from "../ui";
 import { ModelsSection } from "./models";
+import { CARD_SOURCES, DEFAULT_DICT_SOURCES, SOURCE_DESC, SOURCE_LABEL, isMt } from "../dictsources";
 import type { HotkeyAction, HotkeyMap, PermissionStatus, Prefs, Provider, UsageReport } from "../types";
 import "../styles.css";
 
@@ -151,7 +152,6 @@ function TranslateSection({ prefs, applyPrefs, say }: { prefs: Prefs | null; app
             <LangSelect value={prefs?.second_lang ?? "en"} exclude={prefs?.native_lang ?? "zh"} onChange={(v) => applyPrefs({ second_lang: v })} />
           </span>
         </Row>
-        <Row label="点词查词">免费词典 → 模型兜底<Toggle on={!!prefs?.dict_fallback} onClick={() => applyPrefs({ dict_fallback: !prefs?.dict_fallback })} /></Row>
         <Row label="长文分批">
           <Segmented
             value={prefs?.batch_mode ?? "cache"}
@@ -170,6 +170,7 @@ function TranslateSection({ prefs, applyPrefs, say }: { prefs: Prefs | null; app
           ? "速度优先:每批独立请求、并行发出,长文最快;每次只有系统提示部分能命中服务商缓存。"
           : "缓存优先:整篇作为一段对话逐批翻译,前面的批次原样带上,大部分输入命中服务商缓存(按缓存价计费),术语与语气也更连贯;批次串行,长文更慢。总成本是否更低取决于服务商的缓存单价,可在「用量」页对比。"}
       </p>
+      <DictSourcesGroup value={prefs?.dict_sources ?? DEFAULT_DICT_SOURCES} onChange={(v) => applyPrefs({ dict_sources: v })} />
       <Group
         title="翻译提示词"
         foot={<>留空 = 内置默认(英文)。支持 {"{from}"} / {"{to}"} 占位;标签协议与方向指令由应用自动附加。<button className="ml-2 border-none bg-transparent text-accenttx text-[11px] p-0" onClick={() => { setPromptDraft(""); applyPrefs({ custom_prompt: "" }); say("已恢复默认提示词"); }}>恢复默认</button></>}
@@ -200,6 +201,35 @@ function TranslateSection({ prefs, applyPrefs, say }: { prefs: Prefs | null; app
         </Row>
       </Group>
     </>
+  );
+}
+
+/** 查词来源:勾选启用 + 上下调整顺序;按顺序查,第一个查到的为准(查词卡上仍可逐个切换) */
+function DictSourcesGroup({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const enabled = value.split(",").map((s) => s.trim()).filter((s) => CARD_SOURCES.includes(s));
+  const order = [...enabled, ...CARD_SOURCES.filter((s) => !enabled.includes(s))];
+  const commit = (list: string[], on: string[]) => onChange(list.filter((s) => on.includes(s)).join(","));
+  const move = (i: number, d: -1 | 1) => {
+    const j = i + d;
+    if (j < 0 || j >= order.length) return;
+    const next = [...order];
+    [next[i], next[j]] = [next[j], next[i]];
+    commit(next, enabled);
+  };
+  const toggle = (s: string) => commit(order, enabled.includes(s) ? enabled.filter((x) => x !== s) : [...enabled, s]);
+  return (
+    <Group title="点词查词来源" foot="按顺序逐个查,第一个查到的为准;词典查不到时还会尝试词形还原(running → run)。有道与必应只出中文释义,母语不是中文时自动跳过。">
+      {order.map((s, i) => (
+        <Row key={s} label={SOURCE_LABEL[s]} title={SOURCE_DESC[s]}>
+          <span className="text-t3 text-[12px] truncate">{SOURCE_DESC[s]}</span>
+          <span className="inline-flex items-center gap-1 flex-none">
+            <button className="btn !px-1.5" disabled={i === 0} title="上移" onClick={() => move(i, -1)}>↑</button>
+            <button className="btn !px-1.5" disabled={i === order.length - 1} title="下移" onClick={() => move(i, 1)}>↓</button>
+            <Toggle on={enabled.includes(s)} onClick={() => toggle(s)} />
+          </span>
+        </Row>
+      ))}
+    </Group>
   );
 }
 
@@ -261,7 +291,9 @@ function QuickSection({ prefs, providers, applyPrefs, say }: { prefs: Prefs | nu
 
   const failed = HOTKEYS.filter((k) => hotkeys[k.action]?.error);
   const ocrModelMode = prefs?.ocr_engine === "model";
-  const ocrProvider = providers.find((p) => p.id === prefs?.ocr_provider_id) ?? providers.find((p) => p.is_active);
+  // 识图只能用大模型:机翻引擎不进候选
+  const llms = providers.filter((p) => !isMt(p.kind));
+  const ocrProvider = llms.find((p) => p.id === prefs?.ocr_provider_id) ?? llms.find((p) => p.is_active) ?? llms[0];
   return (
     <>
       <Group
@@ -310,7 +342,7 @@ function QuickSection({ prefs, providers, applyPrefs, say }: { prefs: Prefs | nu
                 onChange={(e) => applyPrefs({ ocr_provider_id: Number(e.target.value) })}
               >
                 <option value={0}>跟随当前使用中的模型服务</option>
-                {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                {llms.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </Row>
             <Row label="模型名" title="留空 = 用该服务当前的模型">
@@ -417,7 +449,7 @@ function UsageSection({ prefs, applyPrefs, say }: { prefs: Prefs | null; applyPr
                   <td className="px-3 py-1.5 font-code text-[11px] truncate max-w-[140px]" title={r.provider}>{r.model || "—"}</td>
                   <td className={"px-3 py-1.5 text-right font-medium " + ttftCls(r.ttft_ms)}>{s1(r.ttft_ms)}</td>
                   <td className="px-3 py-1.5 text-right text-t2">{s1(r.latency_ms)}</td>
-                  <td className="px-3 py-1.5 text-right text-t2 whitespace-nowrap" title={r.estimated ? "服务商未返回用量,按字数估算" : undefined}>{r.estimated ? "≈ " : ""}{r.prompt_tokens} / {r.completion_tokens}</td>
+                  <td className="px-3 py-1.5 text-right text-t2 whitespace-nowrap" title={r.estimated ? "服务商未返回用量,按字数估算" : undefined}>{r.engine ? `${r.chars} 字符` : <>{r.estimated ? "≈ " : ""}{r.prompt_tokens} / {r.completion_tokens}</>}</td>
                   <td className="px-3 py-1.5 text-right text-t3">{r.cached_tokens || "—"}</td>
                   <td className="px-3 py-1.5 text-right text-t3">{r.reasoning_tokens || "—"}</td>
                 </tr>

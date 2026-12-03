@@ -139,19 +139,25 @@ export function usageSummary(): Promise<UsageSummary> {
 
 // ---------- 词典 / 生词 / 术语 ----------
 
-export function lookupWord(word: string): Promise<import("./types").DictCard> {
-  return invoke("lookup_word", { word });
+/** source 省略 = 按设置的来源链;exact = 不做词形还原 */
+export function lookupWord(word: string, source?: string, exact?: boolean): Promise<import("./types").DictCard> {
+  return invoke("lookup_word", { word, source: source ?? null, exact: exact ?? null });
 }
 
 export function vocabAdd(input: {
   word: string;
+  surface?: string;
   phonetic: string;
   definition: string;
   source: string;
   sentence?: string;
   article_id?: number | null;
-}): Promise<number> {
-  return invoke<number>("vocab_add", { ...input });
+}): Promise<import("./types").VocabAdded> {
+  return invoke("vocab_add", { ...input });
+}
+
+export function vocabUpdate(id: number, definition: string, phonetic: string): Promise<void> {
+  return invoke("vocab_update", { id, definition, phonetic });
 }
 
 export function vocabList(): Promise<import("./types").VocabEntry[]> {
@@ -164,6 +170,15 @@ export function vocabExamples(id: number): Promise<string[]> {
 
 export function vocabDelete(id: number): Promise<void> {
   return invoke("vocab_delete", { id });
+}
+
+/** 导出到「下载」目录,返回文件路径 */
+export function vocabExport(format: "csv" | "anki"): Promise<string> {
+  return invoke("vocab_export", { format });
+}
+
+export function revealPath(path: string): Promise<void> {
+  return invoke("reveal_path", { path });
 }
 
 // ---------- 生词复习 ----------

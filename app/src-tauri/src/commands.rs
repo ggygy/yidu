@@ -221,16 +221,17 @@ fn form_provider(form: &ProviderForm) -> Result<(Box<dyn providers::Provider>, b
 /// 用表单当前值测试连通(§2.3.3)
 #[tauri::command]
 pub async fn provider_test_form(form: ProviderForm) -> Result<TestResult, String> {
-    if form.base_url.trim().is_empty() {
+    // 机翻引擎的免费 / 官方模式地址留空 = 用内置地址
+    if form.base_url.trim().is_empty() && !crate::mt::is_mt(&form.kind) {
         return Ok(TestResult::fail("network", "请填写地址"));
     }
     if form.model.trim().is_empty() {
         return Ok(TestResult::fail("model", "请填写模型"));
     }
-    let (provider, has_key) = tauri::async_runtime::spawn_blocking(move || form_provider(&form).map(|p| (p, form.kind.clone())))
+    let (provider, has_key) = tauri::async_runtime::spawn_blocking(move || form_provider(&form).map(|p| (p, (form.kind.clone(), form.model.clone()))))
         .await
         .map_err(err)?
-        .map(|((p, k), kind)| (p, k || kind == "ollama"))?;
+        .map(|((p, k), (kind, model))| (p, k || !providers::requires_key(&kind, &model)))?;
     if !has_key {
         return Ok(TestResult::fail("no_key", "缺少 API 密钥"));
     }
@@ -270,7 +271,7 @@ pub async fn provider_test(state: State<'_, AppState>, id: i64) -> Result<TestRe
             .await
             .map_err(err)?
     };
-    if row.kind == "openai_compatible" && !has_key {
+    if providers::requires_key(&row.kind, &row.model) && !has_key {
         return Ok(TestResult::fail("no_key", "缺少 API 密钥"));
     }
     match provider.test_conn().await {
@@ -309,6 +310,7 @@ pub struct PrefsStored {
     pub ocr_engine: Option<String>,    // system(本机识别)| model(多模态模型转写)
     pub ocr_provider_id: Option<i64>,  // model 引擎用哪个 provider;None / 已删 = 当前激活的
     pub ocr_model: Option<String>,     // model 引擎的模型名;空 = 该 provider 自己的模型
+    pub dict_sources: Option<String>,  // v0.7:查词来源顺序(逗号分隔,未列出 = 停用);见 dict::ALL_SOURCES
 }
 
 #[derive(Serialize, Clone)]
@@ -336,6 +338,7 @@ pub struct PrefsEffective {
     pub ocr_engine: String,
     pub ocr_provider_id: Option<i64>,
     pub ocr_model: String,
+    pub dict_sources: String,
 }
 
 /// 四个全局热键动作 → 当前组合键(顺序同 `crate::HOTKEY_ACTIONS`)
@@ -377,6 +380,11 @@ pub fn effective_prefs(p: &PrefsStored) -> PrefsEffective {
         pin_default: p.pin_default.unwrap_or(true),
         direction: p.direction.clone().unwrap_or_else(|| "en2zh".into()),
         dict_fallback: p.dict_fallback.unwrap_or(true),
+        dict_sources: p.dict_sources.clone().unwrap_or_else(|| {
+            // 旧开关「模型兜底」关掉过 → 默认链里去掉 model
+            let d = crate::dict::DEFAULT_SOURCES;
+            if p.dict_fallback == Some(false) { d.replace(",model", "") } else { d.to_string() }
+        }),
         price_per_mtok: p.price_per_mtok.unwrap_or(0.0),
         // trim 后为空视作未设置(用内置默认 prompt)
         custom_prompt: p
@@ -446,6 +454,12 @@ pub fn apply_prefs_update(app: &tauri::AppHandle, state: &AppState, update: Pref
     }
     if let Some(v) = &update.custom_prompt {
         stored.custom_prompt = Some(v.clone());
+    }
+    if let Some(v) = &update.dict_sources {
+        let clean: Vec<&str> = v.split(',').map(str::trim).filter(|x| crate::dict::ALL_SOURCES.contains(x)).collect();
+        let joined = clean.join(",");
+        stored.dict_sources = Some(joined.clone());
+        let _ = state.db.set_state("dict_sources", &joined);
     }
     if update.dict_fallback.is_some() {
         stored.dict_fallback = update.dict_fallback;
@@ -526,26 +540,43 @@ pub fn apply_prefs_update(app: &tauri::AppHandle, state: &AppState, update: Pref
 // ---------- 词典查词(工单 13 链路) ----------
 
 #[tauri::command]
-pub async fn lookup_word(state: State<'_, AppState>, word: String) -> Result<crate::dict::DictCard, String> {
-    crate::dict::lookup(&state.db, &word).await.map_err(err)
+pub async fn lookup_word(
+    state: State<'_, AppState>,
+    word: String,
+    source: Option<String>,
+    exact: Option<bool>,
+) -> Result<crate::dict::DictCard, String> {
+    crate::dict::lookup(&state.db, &word, source.as_deref(), exact.unwrap_or(false)).await.map_err(err)
 }
 
 // ---------- 生词本 ----------
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn vocab_add(
+    app: tauri::AppHandle,
     state: State<AppState>,
     word: String,
+    surface: Option<String>,
     phonetic: String,
     definition: String,
     source: String,
     sentence: Option<String>,
     article_id: Option<i64>,
-) -> Result<i64, String> {
-    state
+) -> Result<crate::db::VocabAdded, String> {
+    let r = state
         .db
-        .add_vocab(&word, &phonetic, &definition, &source, sentence.as_deref(), article_id)
-        .map_err(err)
+        .add_vocab(&word, surface.as_deref(), &phonetic, &definition, &source, sentence.as_deref(), article_id)
+        .map_err(err)?;
+    if r.created {
+        after_vocab_change(&app);
+    }
+    Ok(r)
+}
+
+#[tauri::command]
+pub fn vocab_update(state: State<AppState>, id: i64, definition: String, phonetic: String) -> Result<(), String> {
+    state.db.update_vocab(id, &definition, &phonetic).map_err(err)
 }
 
 /// 生词本删除后托盘的待复习数可能变了
@@ -568,6 +599,56 @@ pub fn vocab_delete(app: tauri::AppHandle, state: State<AppState>, id: i64) -> R
     state.db.delete_vocab(id).map_err(err)?;
     after_vocab_change(&app);
     Ok(())
+}
+
+/// 导出生词本到「下载」目录:csv | anki;返回文件路径(同名文件存在时加 -2、-3…)
+#[tauri::command]
+pub fn vocab_export(app: tauri::AppHandle, state: State<AppState>, format: String) -> Result<String, String> {
+    use crate::vocab_export::{to_anki, to_csv, ymd, Entry};
+    use tauri::Manager;
+    let rows = state.db.vocab_list().map_err(err)?;
+    if rows.is_empty() {
+        return Err("生词本是空的".into());
+    }
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let examples = state.db.vocab_examples(row.id).map_err(err)?;
+        entries.push(Entry { row, examples });
+    }
+    let (body, ext) = match format.as_str() {
+        "csv" => (to_csv(&entries), "csv"),
+        "anki" => (to_anki(&entries), "txt"),
+        f => return Err(format!("未知导出格式:{f}")),
+    };
+    let dir = app.path().download_dir().map_err(err)?;
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let stem = format!("yidu-vocab-{}", ymd(crate::db::now(), ""));
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{n}.{ext}"));
+        n += 1;
+    }
+    std::fs::write(&path, body).map_err(err)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// 在访达 / 资源管理器里定位文件(只允许「下载」目录里的文件,即导出的结果)
+#[tauri::command]
+pub fn reveal_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    use tauri::Manager;
+    let p = std::path::PathBuf::from(&path);
+    let dir = app.path().download_dir().map_err(err)?;
+    if !p.starts_with(&dir) || !p.exists() {
+        return Err("文件不存在".into());
+    }
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg("-R").arg(&p).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let r = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    r.map(|_| ()).map_err(err)
 }
 
 // ---------- 术语库 ----------
