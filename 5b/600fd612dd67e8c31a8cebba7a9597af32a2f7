@@ -1,0 +1,55 @@
+app/widget/YiduWidget.swift
+  s_42fcf9a4a9986b::t_c50644602faee8 1-274
+app/src-tauri/tauri.conf.json
+  s_42fcf9a4a9986b::t_f9a2dffbc8a996 9
+app/widget/YiduWidget.entitlements
+  s_42fcf9a4a9986b::t_a4a98d710fa20a 1-14
+app/src-tauri/tauri.macos.conf.json
+  s_42fcf9a4a9986b::t_f9a2dffbc8a996 38-45
+app/scripts/build-widget.mjs
+  s_42fcf9a4a9986b::t_16d2939814acdc 1-10,12-39,41-67
+  s_42fcf9a4a9986b::t_fd2e7a694804c3 11
+  s_42fcf9a4a9986b::t_5b2802e7106d42 40
+app/src-tauri/src/lib.rs
+  s_42fcf9a4a9986b::t_dc6b1ea91c1e81 24,160,162,348-351
+app/src-tauri/src/widget.rs
+  s_42fcf9a4a9986b::t_3dd02927457222 1-106
+app/src-tauri/src/db.rs
+  s_42fcf9a4a9986b::t_1a3e0f96a35bc2 1140
+  s_42fcf9a4a9986b::t_1e7a220dd4cbf2 314-324
+  s_42fcf9a4a9986b::t_a21f6310f2a628 840-847,849-878
+  s_42fcf9a4a9986b::t_f489550afe24ba 1126
+  s_42fcf9a4a9986b::t_bad1e29346ce16 848
+  s_42fcf9a4a9986b::t_790611625ea303 1113-1125,1127-1139,1141-1149
+.github/workflows/release.yml
+  s_42fcf9a4a9986b::t_18b2bf5aa32a40 132-137
+  s_42fcf9a4a9986b::t_28d5feb0971557 103-104
+  s_42fcf9a4a9986b::t_7eff680cf8da4b 77-97
+app/widget/Info.plist
+  s_42fcf9a4a9986b::t_5b2802e7106d42 25
+  s_42fcf9a4a9986b::t_558a00c5650807 1-24,26-32
+app/src-tauri/Entitlements.plist
+  s_42fcf9a4a9986b::t_37b9ae7731a4f7 1-12
+app/README.md
+  s_42fcf9a4a9986b::t_9d32a3e6303e30 108-115
+app/package.json
+  s_42fcf9a4a9986b::t_f9a2dffbc8a996 9
+app/src-tauri/src/commands.rs
+  s_42fcf9a4a9986b::t_e5d9b2cfaf9753 578-581,584
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "5b600fd612dd67e8c31a8cebba7a9597af32a2f7",
+  "prompts": {},
+  "sessions": {
+    "s_42fcf9a4a9986b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "43a7e5a3-444a-483f-b133-a6c5cec16a04",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangjunzhou <wangjunzhou@trip.com>"
+    }
+  }
+}
