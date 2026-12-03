@@ -105,7 +105,7 @@ gh release create v0.x.y target/release/bundle/macos/译读.app.tar.gz target/re
 - 新词第二天到期;每 24 小时(滚动窗口,不依赖时区)最多引入 20 个新词。migration v11:`review_state.introduced_at` + 为既有生词补建状态(立即到期,仍受上限约束)。
 - 不发通知;托盘菜单的待复习数在评分 / 删词后及每 10 分钟刷新。
 
-## macOS 桌面小组件(issue #12)
+## v0.4.2:macOS 桌面小组件
 
 - 「生词复习」小组件(小 / 中两种尺寸,macOS 12+):待复习数 + 每 30 分钟轮换一个生词(词形 / 音标 / 释义);复习队列为空时展示最近加入的生词。点击打开译读。添加:桌面右键「编辑小组件」→ 搜「译读」。
 - 本体 `widget/YiduWidget.swift`(SwiftUI + WidgetKit),`scripts/build-widget.mjs` 用 swiftc 直接编成通用二进制的 `YiduWidget.appex`(无 Xcode 工程),由 `beforeBuildCommand` 调用,`tauri.macos.conf.json` 的 `bundle.macOS.files` 拷进 `Contents/PlugIns/`。
