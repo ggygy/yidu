@@ -74,14 +74,34 @@ jobs:
         run: npm ci
         working-directory: app
 
-      # beforeBuildCommand 会先跑 npm run build(tsc 严格检查),前端类型错误即失败
+      # 桌面小组件扩展(app/widget/)要在 tauri 打包前用 Developer ID 签好,
+      # 而 tauri 只在打包阶段临时导入 APPLE_CERTIFICATE —— 所以这里先自己导入钥匙串
+      - name: 导入签名证书
+        if: env.SIGNED == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/yidu-signing.keychain-db"
+          KEYCHAIN_PW="$(openssl rand -hex 16)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+      # beforeBuildCommand 会先跑 npm run build(tsc 严格检查)+ 构建小组件扩展,前端类型错误即失败
       - name: 构建 Tauri 应用(签名+公证)
         if: env.SIGNED == 'true'
         run: npm run tauri build -- --target ${{ matrix.target }}
         working-directory: app
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # 证书已由上一步导入钥匙串:不再传 APPLE_CERTIFICATE(否则 tauri 再导一份,codesign 报身份歧义)。
+          # beforeBuildCommand 里的 scripts/build-widget.mjs 也靠 APPLE_SIGNING_IDENTITY 给小组件扩展签名。
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -109,6 +129,12 @@ jobs:
           echo "== 校验 app: $APP"
           codesign --verify --deep --strict "$APP"
           codesign -dv "$APP" 2>&1 | grep -E "Authority|TeamIdentifier" || true
+          # 桌面小组件:必须在、必须是 Developer ID 签名且保留自己的沙盒权限(没被主应用签名覆盖)
+          WIDGET="$APP/Contents/PlugIns/YiduWidget.appex"
+          echo "== 校验小组件: $WIDGET"
+          codesign --verify --strict "$WIDGET"
+          codesign -dv "$WIDGET" 2>&1 | grep -q "TeamIdentifier=${{ secrets.APPLE_TEAM_ID }}"
+          codesign -d --entitlements - --xml "$WIDGET" | grep -q "com.apple.security.app-sandbox"
           spctl -a -t exec -vv "$APP"
           stapler validate "$APP"
           hdiutil detach "$MNT"

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:widget": "node scripts/build-widget.mjs",
     "tauri": "tauri",
     "app": "npm install && tauri dev",
     "bench:lang": "node scripts/bench-langdetect.mjs"

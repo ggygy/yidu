@@ -35,5 +35,13 @@
         "windowEffects": { "effects": ["popover"], "state": "active" }
       }
     ]
+  },
+  "bundle": {
+    "macOS": {
+      "entitlements": "Entitlements.plist",
+      "files": {
+        "PlugIns/YiduWidget.appex": "target/widget/YiduWidget.appex"
+      }
+    }
   }
 }

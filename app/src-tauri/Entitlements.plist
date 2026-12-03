@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 桌面小组件(widget/):主应用往这个 App Group 容器写 widget.json。
+	     macOS 15 起访问 App Group 容器须带该权限,否则弹「想访问其他 App 的数据」。 -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>2VS7ZAN44A.com.yidu.desktop</string>
+	</array>
+</dict>
+</plist>

@@ -21,6 +21,7 @@ mod sse;
 mod translate;
 mod validate;
 mod vocab_export;
+mod widget;
 
 use anyhow::Result;
 use std::sync::atomic::AtomicU64;
@@ -156,8 +157,9 @@ fn build_tray_menu(app: &tauri::AppHandle, statuses: &HotkeyMap) -> tauri::Resul
     }
 }
 
-/// 重建托盘菜单(待复习数变了:评分 / 删词 / 托盘被点开时)
+/// 重建托盘菜单(待复习数变了:评分 / 删词 / 托盘被点开时),并同步桌面小组件快照
 pub fn refresh_tray(app: &tauri::AppHandle) {
+    widget::sync(app);
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
     let map = app.try_state::<HotkeyState>().map(|st| st.0.lock().unwrap().clone()).unwrap_or_default();
     if let Ok(menu) = build_tray_menu(app, &map) {
@@ -343,7 +345,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // 待复习数随时间增长(词到期):托盘菜单每 10 分钟重建一次
+            // 桌面小组件:启动即写一次快照(之后随 refresh_tray 更新)
+            widget::sync(app.handle());
+
+            // 待复习数随时间增长(词到期):托盘菜单 + 小组件快照每 10 分钟重建一次
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
