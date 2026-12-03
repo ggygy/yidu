@@ -1,0 +1,19 @@
+app/scripts/build-widget.mjs
+  s_42fcf9a4a9986b::t_1a080be166cfba 48-51,60-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.54-trip",
+  "base_commit_sha": "a233ac9d19cf9431a32a31edc35cd47011a45d6b",
+  "prompts": {},
+  "sessions": {
+    "s_42fcf9a4a9986b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "43a7e5a3-444a-483f-b133-a6c5cec16a04",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "wangjunzhou <wangjunzhou@trip.com>"
+    }
+  }
+}
