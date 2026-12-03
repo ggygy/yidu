@@ -3,11 +3,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api";
 import { Icon } from "../icons";
 import {
-  PRESETS, THINKING_FORMATS, THINKING_MODES, cachedModels, thinkingOf, clearTest, fetchModels, parseExtra, runTest, testState, uniqueName,
+  MT_MODES, MT_MODE_HINT, MT_PRESETS, modelLabel, PRESETS, THINKING_FORMATS, THINKING_MODES, cachedModels, thinkingOf, clearTest, fetchModels, parseExtra, runTest, testState, uniqueName,
   type TestState,
 } from "../providers";
 import { ConfirmCard, Segmented, Toggle } from "../ui";
 import type { Provider, TestResult } from "../types";
+import { isMt } from "../dictsources";
+
+const ALL_PRESETS = { ...PRESETS, ...MT_PRESETS };
 
 function StatusDot({ t }: { t: TestState | null }) {
   const c = !t ? "var(--fill-2)" : t.ok ? "var(--ok)" : "var(--danger)";
@@ -53,16 +56,18 @@ export function ModelsSection({ providers, refreshProviders, say }: { providers:
     setAdding(false);
     const pr = name === "__custom__"
       ? { kind: "openai_compatible", base_url: "", model: "", name: uniqueName("自定义", providers) }
-      : { ...PRESETS[name], name: uniqueName(name.replace(/[（(].*[)）]$/, "").trim(), providers) };
+      : { ...ALL_PRESETS[name], name: uniqueName(name.replace(/[（(].*[)）]$/, "").trim(), providers) };
     try {
       const saved = await api.providerSave({ id: null, name: pr.name, kind: pr.kind, base_url: pr.base_url, model: pr.model });
       await refreshProviders();
       setSelId(saved.id);
       setFocusKey((n) => n + 1);
-      // Ollama 免密钥:直接测试 + 拉模型
+      // Ollama 免密钥:直接测试 + 拉模型;免密钥的机翻引擎直接测试
       if (pr.kind === "ollama") {
         runTest(saved).then(bump);
         fetchModels(saved).catch(() => {});
+      } else if (isMt(pr.kind) && pr.model === "free") {
+        runTest(saved).then(bump);
       }
     } catch (e) { say(String(e)); }
   };
@@ -92,7 +97,7 @@ export function ModelsSection({ providers, refreshProviders, say }: { providers:
                     <span className="text-[13px] truncate">{p.name}</span>
                     {p.is_active && <span className={"text-[11px] px-1.5 rounded-full whitespace-nowrap " + (on ? "ring-1 ring-inset ring-[color-mix(in_srgb,var(--on-accent)_60%,transparent)]" : "bg-accentsoft text-accenttx")}>使用中</span>}
                   </span>
-                  <span className="sub block text-[11px] font-code truncate">{p.model || "未选模型"}</span>
+                  <span className="sub block text-[11px] font-code truncate">{modelLabel(p) || "未选模型"}</span>
                 </span>
               </button>
             );
@@ -106,8 +111,11 @@ export function ModelsSection({ providers, refreshProviders, say }: { providers:
               {Object.entries(PRESETS).map(([k, v]) => (
                 <button key={k} onClick={() => addPreset(k)}>{k}<span className="ml-auto pl-3 text-[11px] text-t3">{v.hint}</span></button>
               ))}
-              <hr />
               <button onClick={() => addPreset("__custom__")}>自定义(OpenAI 兼容)…</button>
+              <hr />
+              {Object.entries(MT_PRESETS).map(([k, v]) => (
+                <button key={k} onClick={() => addPreset(k)}>{k}<span className="ml-auto pl-3 text-[11px] text-t3">{v.hint}</span></button>
+              ))}
             </div>
           </>
         )}
@@ -131,6 +139,13 @@ function PresetGrid({ onPick }: { onPick: (k: string) => void }) {
         <div className="text-[13px] font-semibold">自定义</div>
         <div className="text-[11px] text-t3 mt-0.5">任意 OpenAI 兼容地址</div>
       </button>
+      <p className="col-span-2 text-[11px] text-t3 mt-2 mb-0">或用机器翻译引擎(更快、按字符计费或免费,不支持提示词与思考):</p>
+      {Object.entries(MT_PRESETS).map(([k, v]) => (
+        <button key={k} className="gl text-left px-3 py-2.5 hover:bg-surface2" onClick={() => onPick(k)}>
+          <div className="text-[13px] font-semibold">{k}</div>
+          <div className="text-[11px] text-t3 mt-0.5">{v.hint}</div>
+        </button>
+      ))}
     </div>
   );
 }
@@ -206,7 +221,9 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
   useEffect(() => { setResult(testState({ ...p, base_url: base, model })); }, [base, model]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 实际会附加的字段:随设置 / 地址 / 模型实时预览
+  const mt = isMt(p.kind);
   useEffect(() => {
+    if (mt) return;
     const ex = JSON.stringify({ thinking_mode: tmode, thinking_format: tformat, thinking_custom: custom || undefined });
     api.thinkingPreview({ id: p.id, kind: p.kind, base_url: base, model, extra: ex }).then(setPreview).catch(() => setPreview(null));
   }, [tmode, tformat, custom, base, model, p.id, p.kind]);
@@ -268,7 +285,25 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
     const q = modelQuery.trim().toLowerCase();
     return models.filter((m) => !q || m.toLowerCase().includes(q)).slice(0, 300);
   }, [models, modelQuery]);
-  const needsKey = p.kind !== "ollama";
+  // 机翻引擎:model = 接入方式;官方 API 必须有密钥,DeepLX 密钥可选,免密钥模式不显示
+  const needsKey = mt ? model === "api" : p.kind !== "ollama";
+  const showKey = mt ? model !== "free" : needsKey;
+  const [region, setRegion] = useState(typeof extra.region === "string" ? extra.region : "");
+  const saveRegion = async () => {
+    const next = { ...parseExtra(p) };
+    if (region.trim()) next.region = region.trim(); else delete next.region;
+    try {
+      await api.providerSave({ id: p.id, name: p.name, kind: p.kind, base_url: p.base_url, model: p.model, extra: JSON.stringify(next) });
+      await refreshProviders();
+      clearTest(p.id);
+    } catch (e) { say(String(e)); }
+  };
+  const setMode = (m: string) => {
+    setModel(m);
+    clearTest(p.id);
+    scheduleSave(name, base, m);
+    if (m !== "free" && !p.has_key) setEditingKey(true);
+  };
 
   return (
     <div className="min-w-0">
@@ -278,11 +313,23 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
       </div>
 
       <div className="gl">
+        {mt && (
+          <div className="gr">
+            <span className="w-[64px] flex-none">接入方式</span>
+            <Segmented value={model} options={MT_MODES[p.kind] ?? []} onChange={setMode} />
+          </div>
+        )}
         <div className="gr">
           <span className="w-[64px] flex-none">地址</span>
-          <input className="field mono flex-1" value={base} placeholder="https://…/v1" onChange={(e) => { setBase(e.target.value); scheduleSave(name, e.target.value, model); }} spellCheck={false} />
+          <input
+            className="field mono flex-1"
+            value={base}
+            placeholder={!mt ? "https://…/v1" : model === "deeplx" ? "http://localhost:1188/translate" : "留空 = 官方地址"}
+            onChange={(e) => { setBase(e.target.value); scheduleSave(name, e.target.value, model); }}
+            spellCheck={false}
+          />
         </div>
-        {needsKey && (
+        {showKey && (
           <div className="gr">
             <span className="w-[64px] flex-none">API 密钥</span>
             {editingKey ? (
@@ -309,6 +356,13 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
             )}
           </div>
         )}
+        {mt && p.kind === "microsoft" && model === "api" && (
+          <div className="gr">
+            <span className="w-[64px] flex-none">区域</span>
+            <input className="field mono flex-1" value={region} placeholder="global 资源留空,如 eastasia" onChange={(e) => setRegion(e.target.value)} onBlur={saveRegion} spellCheck={false} />
+          </div>
+        )}
+        {!mt && <>
         <div className="gr relative">
           <span className="w-[64px] flex-none">模型</span>
           <div className="flex-1 min-w-0 flex items-center gap-1.5">
@@ -371,7 +425,11 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
             <input className="field mono flex-1" value={custom} placeholder='如 {"reasoning_effort": "none"}' onChange={(e) => setCustom(e.target.value)} onBlur={() => saveExtra(tmode, "custom", custom)} spellCheck={false} />
           </div>
         )}
+        </>}
       </div>
+      {mt ? (
+        <div className="gf selectable">{MT_MODE_HINT[`${p.kind}:${model}`] ?? ""}<br />机器翻译不使用提示词;术语库照常生效(术语按译法原样保留)。</div>
+      ) : (
       <div className="gf selectable">
         {preview
           ? <>请求体附加 <span className="font-code text-t2">{preview}</span>{tmode === "auto" ? "(已知服务商自动关闭思考)" : ""};服务商不认时自动降级或去掉重试。</>
@@ -381,11 +439,12 @@ function Detail({ p, providers, refreshProviders, say, focusKey, onTested, onDel
         <br />请求 <span className="font-code">POST {requestUrl(p.kind, base)}</span>
         {models.length > 0 && <> · 已拉取 {models.length} 个模型</>}
       </div>
+      )}
 
       {/* 测试结果 */}
       <div className={"mt-3 rounded-lg px-3 py-2 text-[12px] flex items-center gap-2 " + (!result ? "bg-surface2 text-t3" : result.ok ? "bg-[color-mix(in_srgb,var(--ok)_14%,transparent)] text-t1" : "bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] text-t1")}>
         <StatusDot t={result} />
-        {testing ? "测试中…" : !result ? "未测试 · 改动地址、密钥或模型后需重新测试" : result.ok ? <span><b>已连通</b> · {result.ms} ms</span> : <span className="min-w-0 break-all"><b>{KIND_ZH[result.kind]}</b> · {result.msg}</span>}
+        {testing ? "测试中…" : !result ? `未测试 · 改动地址、密钥或${mt ? "接入方式" : "模型"}后需重新测试` : result.ok ? <span><b>已连通</b> · {result.ms} ms</span> : <span className="min-w-0 break-all"><b>{KIND_ZH[result.kind]}</b> · {result.msg}</span>}
       </div>
 
       <div className="flex items-center gap-2 mt-3">

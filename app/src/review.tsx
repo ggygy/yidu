@@ -2,6 +2,7 @@
 // 调度在 Rust(srs.rs,SM-2 变体);「忘了」的词 10 分钟后到期,本次复习末尾再出现一次。
 import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
+import { speak } from "./dictsources";
 import type { ReviewCard, ReviewGrade } from "./types";
 
 const GRADES: { grade: ReviewGrade; key: string; label: string; cls: string }[] = [
@@ -17,9 +18,12 @@ function nextLabel(grade: ReviewGrade, days: number): string {
   return `${Math.round(days / 30)} 个月后`;
 }
 
-/** 例句里把目标词挖空(揭示前),避免例句直接泄题 */
-function mask(sentence: string, lemma: string): string {
-  const re = new RegExp(`\\b${lemma.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\w*`, "gi");
+/** 例句里把目标词挖空(揭示前),避免例句直接泄题;见过的词形(ran / running)一并挖掉 */
+function mask(sentence: string, lemma: string, forms: string): string {
+  const words = [lemma, ...forms.split(",")].map((w) => w.trim()).filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`\\b(?:${words.join("|")})\\w*`, "gi");
   return sentence.replace(re, "____");
 }
 
@@ -36,6 +40,18 @@ export function ReviewSession({ onClose, say }: { onClose: (reviewed: number) =>
 
   const card = queue && pos < queue.length ? queue[pos] : null;
   const finished = !!queue && pos >= queue.length;
+
+  // 没存过本文例句的词:用查词卡(多半命中本地缓存)里的词典例句兜底
+  const [dictEx, setDictEx] = useState<string[]>([]);
+  const cardId = card?.entry_id;
+  useEffect(() => {
+    setDictEx([]);
+    if (!card || card.examples.length > 0) return;
+    let live = true;
+    api.lookupWord(card.lemma).then((c) => { if (live) setDictEx(c.examples.slice(0, 2).map((e) => e.en).filter(Boolean)); }).catch(() => {});
+    return () => { live = false; };
+  }, [cardId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const examples = card ? (card.examples.length > 0 ? card.examples : dictEx) : [];
 
   const grade = async (g: ReviewGrade) => {
     if (!card || !shown || busy) return;
@@ -70,8 +86,6 @@ export function ReviewSession({ onClose, say }: { onClose: (reviewed: number) =>
     window.addEventListener("keydown", h, true);
     return () => window.removeEventListener("keydown", h, true);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const speak = (w: string) => { new Audio(`https://dict.youdao.com/dictvoice?type=0&audio=${encodeURIComponent(w)}`).play().catch(() => {}); };
 
   return (
     <div className="fixed inset-0 z-[70] bg-doc flex flex-col items-center [animation:fadein_0.15s]">
@@ -109,11 +123,12 @@ export function ReviewSession({ onClose, say }: { onClose: (reviewed: number) =>
               {shown && card.phonetic && <span className="text-[13px] text-t3">/{card.phonetic}/</span>}
               <button className="border-none bg-transparent text-[12px] text-t3 hover:text-t1" onClick={() => speak(card.lemma)}>发音</button>
             </div>
-            {card.examples.length > 0 && (
+            {examples.length > 0 && (
               <div className="w-full flex flex-col gap-2">
-                {card.examples.map((ex, i) => (
+                {card.examples.length === 0 && <span className="text-[11px] text-t3">词典例句</span>}
+                {examples.map((ex, i) => (
                   <p key={i} className="m-0 text-[14px] leading-[1.7] italic text-t2 pl-3 border-l-2 border-line selectable">
-                    “{(shown ? ex : mask(ex, card.lemma)).slice(0, 260)}{ex.length > 260 ? "…" : ""}”
+                    “{(shown ? ex : mask(ex, card.lemma, card.forms ?? "")).slice(0, 260)}{ex.length > 260 ? "…" : ""}”
                   </p>
                 ))}
               </div>

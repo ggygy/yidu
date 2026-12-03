@@ -9,13 +9,15 @@ import { Md, PassBlock } from "../md";
 import { copyText, isPassthrough, linkDefs, toUnits, type Unit } from "../blocks";
 import { Icon } from "../icons";
 import * as api from "../api";
+import { htmlToMarkdown, insertAtCursor } from "../htmlmd";
 import { LANGS, autoDirection, autoLabel, dirLabel, dirShort, langShort, langZh, makeDir, targetFor } from "../languages";
 import { DirPicker } from "../dirselect";
 import { VocabCard } from "../vocabcard";
 import { IS_MAC, initNative } from "../native";
 import { Segmented, TbButton } from "../ui";
 import { IDLE, LiveStatus, MetricsDetail, metricsLine, reduceLive, sec, startLive, type Live } from "../metrics";
-import { cachedModels, fetchModels, testState } from "../providers";
+import { cachedModels, fetchModels, modelLabel, testState } from "../providers";
+import { isMt } from "../dictsources";
 import { applyReading, stepScale } from "../reader";
 import { addUsage, EMPTY_USAGE } from "../types";
 import type { Block, Prefs, Provider, SessionUsage, StreamEvent } from "../types";
@@ -336,7 +338,7 @@ function QuickApp() {
       if (model && model !== next.model) await api.providerSave({ id, name: next.name, kind: next.kind, base_url: next.base_url, model });
       if (!next.is_active) await api.providerSetActive(id);
       await refreshProviders();
-      say(`已切换到 ${next.name} · ${model ?? next.model}`);
+      say(isMt(next.kind) ? `已切换到 ${next.name}` : `已切换到 ${next.name} · ${model ?? next.model}`);
     } catch (e) { say(String(e)); }
   };
 
@@ -575,10 +577,10 @@ function QuickApp() {
         <div className="relative min-w-0">
           <button
             className="pbtn max-w-[170px]"
-            title={active ? `${active.name} · ${active.model}` : "未配置模型"}
+            title={active ? `${active.name} · ${modelLabel(active)}` : "未配置模型"}
             onClick={(e) => { e.stopPropagation(); if (!providers.length) { openSettings(); return; } setProvOpen(!provOpen); setDirOpen(false); }}
           >
-            {active ? <span className="truncate">{active.model}</span> : <span className="text-t3">未配置</span>}<Icon n="chev" size={11} />
+            {active ? <span className="truncate">{isMt(active.kind) ? active.name : active.model}</span> : <span className="text-t3">未配置</span>}<Icon n="chev" size={11} />
           </button>
           {provOpen && (
             <div className="menu absolute z-40 top-full mt-1 right-0 w-[290px] max-h-[420px] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
@@ -592,13 +594,15 @@ function QuickApp() {
                         <span className="w-3 flex-none text-accenttx">{p.is_active ? "✓" : ""}</span>
                         <span className="min-w-0 flex flex-col leading-tight py-0.5">
                           <span className="truncate">{p.name}</span>
-                          <span className="font-code text-[11px] text-t3 truncate">{p.model}</span>
+                          <span className="font-code text-[11px] text-t3 truncate">{modelLabel(p)}</span>
                         </span>
                         <span className={"ml-auto pl-2 text-[11px] " + (!t ? "text-t3" : t.ok ? "text-t3" : "text-danger")}>{!t ? "" : t.ok ? `${t.ms} ms` : "连接失败"}</span>
                       </button>
-                      <button className="!w-7 !px-0 justify-center flex-none" title="换模型" onClick={() => toggleExpand(p)}>
-                        <span className={"inline-block transition-transform " + (expandProv === p.id ? "rotate-90" : "")}>›</span>
-                      </button>
+                      {isMt(p.kind) ? <span className="!w-7 flex-none" /> : (
+                        <button className="!w-7 !px-0 justify-center flex-none" title="换模型" onClick={() => toggleExpand(p)}>
+                          <span className={"inline-block transition-transform " + (expandProv === p.id ? "rotate-90" : "")}>›</span>
+                        </button>
+                      )}
                     </div>
                     {expandProv === p.id && (
                       <div className="pl-5 pb-1 max-h-[200px] overflow-y-auto">
@@ -643,13 +647,23 @@ function QuickApp() {
           title="⌘↩ 翻译 · Esc 取消"
           onChange={(e) => setInput(e.target.value)}
           onPaste={(e) => {
-            const t = e.clipboardData.getData("text");
+            const ta = e.currentTarget;
+            const plain = e.clipboardData.getData("text/plain") || e.clipboardData.getData("text");
+            // 格式选 Markdown:富文本(网页 / 文档)按 HTML 结构还原成 Markdown(表格、标题、列表、链接)
+            const md = fmt === "md" ? htmlToMarkdown(e.clipboardData.getData("text/html")) : null;
+            const t = md ?? plain;
             // 图片:必须在事件内同步取出 File(事件返回后 clipboardData 不可靠)。文本与图片并存(从表格 / 文档复制)时取文本
             const img = Array.from(e.clipboardData.items).find((i) => i.kind === "file" && i.type.startsWith("image/"))?.getAsFile();
             e.preventDefault();
-            if (t) pasteOrType(t);
-            else if (img) ocrPaste(img);
-            else say("剪贴板里没有文本或图片");
+            if (!t) {
+              if (img) ocrPaste(img);
+              else say("剪贴板里没有文本或图片");
+              return;
+            }
+            // 框里没有内容(或已全选):整体替换并按设置自动翻译;否则插到光标处,不打断编辑
+            const whole = !input.trim() || (ta.selectionStart === 0 && ta.selectionEnd === input.length);
+            if (whole) pasteOrType(t);
+            else insertAtCursor(ta, t);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); fire(); }
@@ -661,7 +675,7 @@ function QuickApp() {
           )}
           <button
             className="border-none bg-transparent text-[11px] text-t3 hover:text-t1 px-1"
-            title="原文格式:自动按 Markdown 语法密度判定;纯文本 = 保留单换行、行首 # > 1. 不当作 Markdown"
+            title="原文格式:自动 = 按 Markdown 语法密度判定;Markdown = 网页 / 文档粘贴还原成 Markdown,并猜表格、列表、标题、代码;纯文本 = 保留单换行、行首 # > 1. 不当作 Markdown"
             onClick={() => setFmt(fmt === "auto" ? "md" : fmt === "md" ? "plain" : "auto")}
           >{fmt === "auto" ? "格式:自动" : fmt === "md" ? "格式:Markdown" : "格式:纯文本"}</button>
           {/* 主操作收进源文框(§2.7.4:状态栏只留指标 + 复制 + 存入) */}
@@ -701,7 +715,7 @@ function QuickApp() {
         )}
         {word && (
           <>
-            <VocabCard inline word={word} onClose={() => setWord(null)} onAdded={() => say("已加入生词本")} />
+            <VocabCard inline word={word} onClose={() => setWord(null)} onAdded={(r, lemma) => say(r.created ? `「${lemma}」已加入生词本` : `「${lemma}」已在生词本`)} />
             <button className="self-start border-none bg-transparent text-[11px] text-t3 hover:text-t1 px-1" onClick={() => fire(word, null, true)}>改用模型翻译这个词</button>
           </>
         )}

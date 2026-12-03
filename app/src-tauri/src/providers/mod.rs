@@ -138,6 +138,16 @@ pub fn shared_client() -> &'static reqwest::Client {
     })
 }
 
+/// 大模型类 Provider(能对话 / 出词典结构 / 识图);机翻引擎(mt::KINDS)不算
+pub fn is_llm(kind: &str) -> bool {
+    matches!(kind, "openai_compatible" | "ollama")
+}
+
+/// 是否缺密钥就不能用(OpenAI 兼容恒需;机翻引擎官方 API 模式需要)
+pub fn requires_key(kind: &str, model: &str) -> bool {
+    kind == "openai_compatible" || crate::mt::needs_key(kind, model)
+}
+
 /// 按配置构建 Provider;key 优先 dev 环境变量,否则 Keychain(不落库)
 pub fn build(row: &ProviderRow) -> Result<Box<dyn Provider>> {
     build_with_key(row, crate::keychain::effective_key(row.id))
@@ -161,6 +171,7 @@ pub fn build_with_key(row: &ProviderRow, key: Option<String>) -> Result<Box<dyn 
             thinking: thinking::param_for(row.id, &row.kind, &row.base_url, &row.model, &row.extra),
             provider_id: row.id,
         })),
+        k if crate::mt::is_mt(k) => Ok(Box::new(crate::mt::MtProvider(crate::mt::build_with_key(row, key)?))),
         other => Err(anyhow!("未知 provider 类型:{other}")),
     }
 }

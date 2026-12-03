@@ -9,10 +9,12 @@ import * as api from "./api";
 import { dirLabel, langZh, splitDir, autoDirection } from "./languages";
 import { DirPicker } from "./dirselect";
 import { VocabCard } from "./vocabcard";
+import { VocabBook } from "./vocabbook";
+import { htmlToMarkdown, insertAtCursor } from "./htmlmd";
 import { ReviewSession } from "./review";
 import { IS_MAC, initNative } from "./native";
 import { applyReading, stepScale } from "./reader";
-import { ConfirmCard, Segmented, TbButton, fmtTokens } from "./ui";
+import { ConfirmCard, Segmented, SheetPanel, TbButton, fmtTokens } from "./ui";
 import { IDLE, LiveStatus, MetricsDetail, reduceLive, sec, startLive, type Live } from "./metrics";
 import { addUsage, EMPTY_USAGE } from "./types";
 import type { Article, Block, DictCard, GlossaryItem, Prefs, Provider, SessionUsage, StreamEvent, VocabEntry } from "./types";
@@ -38,65 +40,6 @@ function fmtDate(ts: number): string {
 }
 
 // ---------- 生词本 / 术语库(弹出面板) ----------
-
-function SheetPanel({ title, count, onClose, children, foot }: { title: string; count: number; onClose: () => void; children: React.ReactNode; foot: React.ReactNode }) {
-  return (
-    <>
-      <div className="fixed inset-0 z-40" onClick={onClose} />
-      <aside className="fixed right-3 top-[60px] bottom-3 w-[320px] bg-surface rounded-xl shadow-[var(--shadow-card)] z-50 flex flex-col gap-2.5 px-3 pt-3 pb-2.5 [animation:fadein_0.15s]" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center gap-2 px-1">
-          <b className="text-[13px] font-semibold">{title}</b><span className="text-[11px] text-t3">{count}</span>
-          <span className="flex-1" />
-          <TbButton icon="x" title="关闭" onClick={onClose} size={13} />
-        </div>
-        {children}
-        <div className="border-t-[0.5px] border-line pt-2 px-1 text-[11px] text-t3">{foot}</div>
-      </aside>
-    </>
-  );
-}
-
-function VocabPanel({ onClose, onCount, onReview, say }: { onClose: () => void; onCount: (n: number) => void; onReview: () => void; say: (m: string) => void }) {
-  const [due, setDue] = useState(0);
-  const [items, setItems] = useState<VocabEntry[]>([]);
-  const [openId, setOpenId] = useState<number | null>(null);
-  const [examples, setExamples] = useState<string[]>([]);
-  const refresh = () => {
-    api.vocabList().then((v) => { setItems(v); onCount(v.length); }).catch(() => {});
-    api.reviewCount().then(setDue).catch(() => {});
-  };
-  useEffect(() => { refresh(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  return (
-    <SheetPanel title="生词本" count={items.length} onClose={onClose} foot="点原文单词即可收藏 · 新词第二天开始复习">
-      <button className={"btn justify-center " + (due > 0 ? "primary" : "")} disabled={items.length === 0} onClick={onReview}>
-        {due > 0 ? `复习(${due} 个待复习)` : "复习 · 暂无到期"}
-      </button>
-      <div className="flex-1 overflow-y-auto flex flex-col gap-0.5">
-        {items.map((v) => (
-          <div
-            key={v.id}
-            className="group py-1.5 px-2 rounded-md flex flex-col gap-0.5 hover:bg-surface2"
-            onClick={() => {
-              if (openId === v.id) { setOpenId(null); return; }
-              setOpenId(v.id);
-              api.vocabExamples(v.id).then(setExamples).catch(() => setExamples([]));
-            }}
-          >
-            <div className="text-[13px] text-t1 flex items-center gap-1.5">
-              <span>{v.lemma}</span>{v.phonetic && <span className="text-t3 text-[11px]">/{v.phonetic}/</span>}
-              <span className="flex-1" />
-              <span className="text-[11px] text-t3">{v.source === "dict" ? "词典" : v.source === "model" ? "模型" : "手动"} · {v.examples} 例句</span>
-              <button className="tbtn !w-5 !h-5 opacity-0 group-hover:opacity-100" title="删除" onClick={(e) => { e.stopPropagation(); api.vocabDelete(v.id).then(refresh); say("已删除"); }}><Icon n="x" size={11} /></button>
-            </div>
-            <div className="text-[12px] text-t2">{v.definition.slice(0, 90)}{v.definition.length > 90 ? "…" : ""}</div>
-            {openId === v.id && examples.map((ex, i) => <div key={i} className="text-[11px] text-t3 mt-1 pl-2 border-l-2 border-line">“{ex.slice(0, 160)}”</div>)}
-          </div>
-        ))}
-        {items.length === 0 && <div className="p-2 text-t3 text-[12px]">还没有生词 · 阅读时点任意英文词收藏</div>}
-      </div>
-    </SheetPanel>
-  );
-}
 
 function GlossaryPanel({ onClose, say, onChanged }: { onClose: () => void; say: (m: string) => void; onChanged: (g: GlossaryItem[]) => void }) {
   const [items, setItems] = useState<GlossaryItem[]>([]);
@@ -144,7 +87,7 @@ function App() {
     return v === "split" || v === "zh" ? v : "interleave";
   });
   const [doc, setDoc] = useState<{ article: Article; blocks: Block[] } | null>(null);
-  const [vocab, setVocab] = useState<{ word: string; x: number; y: number; sentence?: string } | null>(null);
+  const [vocab, setVocab] = useState<{ word: string; surface?: string; x: number; y: number; sentence?: string } | null>(null);
   const [vocabCount, setVocabCount] = useState(0);
   const [glossary, setGlossary] = useState<GlossaryItem[]>([]);
   const [articles, setArticles] = useState<Article[]>([]);
@@ -406,7 +349,7 @@ function App() {
   };
 
   const En = ({ text, cls }: { text: string; cls?: string }) => (
-    <div className={"en md " + (cls ?? "text-[length:var(--en-size)] leading-[var(--en-line)]")}><Md text={text} defs={defs} onWord={(w, x, y) => setVocab({ word: w, x, y, sentence: text })} /></div>
+    <div className={"en md " + (cls ?? "text-[length:var(--en-size)] leading-[var(--en-line)]")}><Md text={text} defs={defs} onWord={(w, x, y, ctx) => setVocab({ word: w, surface: ctx?.surface, x, y, sentence: ctx?.sentence })} /></div>
   );
   const glossaryHits: TermHit[] = useMemo(() => glossary.filter((g) => g.enabled).map((g) => ({ from: g.term, to: g.translation })), [glossary]);
   const units = useMemo(() => toUnits(blocks), [blocks]);
@@ -620,6 +563,14 @@ function App() {
                     value={draft}
                     placeholder="粘贴要翻译的文本(支持 markdown),或拖入 .md / .txt 文件"
                     onChange={(e) => setDraft(e.target.value)}
+                    onPaste={(e) => {
+                      // 格式选 Markdown:富文本按 HTML 结构转 Markdown 后插到光标处;其余走原生粘贴
+                      if (draftFmt !== "md") return;
+                      const md = htmlToMarkdown(e.clipboardData.getData("text/html"));
+                      if (!md) return;
+                      e.preventDefault();
+                      insertAtCursor(e.currentTarget, md);
+                    }}
                     onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) startTranslate(); }}
                     onDrop={async (e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0]; if (f) setDraft(await f.text()); }}
                     onDragOver={(e) => e.preventDefault()}
@@ -702,15 +653,18 @@ function App() {
         </div>
       )}
 
-      {panel === "vocab" && <VocabPanel onClose={() => setPanel(null)} onCount={setVocabCount} onReview={() => { setPanel(null); setReviewing(true); }} say={say} />}
+      {panel === "vocab" && <VocabBook onClose={() => setPanel(null)} onCount={setVocabCount} onReview={() => { setPanel(null); setReviewing(true); }} say={say} />}
       {reviewing && <ReviewSession say={say} onClose={(n) => { setReviewing(false); if (n) say(`已复习 ${n} 张`); }} />}
       {panel === "glossary" && <GlossaryPanel onClose={() => setPanel(null)} say={say} onChanged={setGlossary} />}
 
       {vocab && (
         <VocabCard
-          word={vocab.word} x={vocab.x} y={vocab.y} sentence={vocab.sentence} articleId={doc?.article.id}
+          word={vocab.word} surface={vocab.surface} x={vocab.x} y={vocab.y} sentence={vocab.sentence} articleId={doc?.article.id}
           onClose={() => setVocab(null)}
-          onAdded={() => { setVocabCount((c) => c + 1); say(`「${vocab.word}」已加入生词本`); }}
+          onAdded={(r, lemma) => {
+            if (r.created) { setVocabCount((c) => c + 1); say(`「${lemma}」已加入生词本`); }
+            else say(`「${lemma}」已在生词本${vocab.sentence ? ",已补充例句" : ""}`);
+          }}
         />
       )}
       <input

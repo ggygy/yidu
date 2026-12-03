@@ -97,3 +97,21 @@ export function prettyAccel(a: string): string {
 export function fmtTokens(n: number): string {
   return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 }
+
+/** 右侧弹出面板(生词本 / 术语库);wide 用于需要内嵌查词卡的生词本 */
+export function SheetPanel({ title, count, onClose, children, foot, wide }: { title: string; count: number; onClose: () => void; children: React.ReactNode; foot: React.ReactNode; wide?: boolean }) {
+  return (
+    <>
+      <div className="fixed inset-0 z-40" onClick={onClose} />
+      <aside className={"fixed right-3 top-[60px] bottom-3 " + (wide ? "w-[380px]" : "w-[320px]") + " bg-surface rounded-xl shadow-[var(--shadow-card)] z-50 flex flex-col gap-2.5 px-3 pt-3 pb-2.5 [animation:fadein_0.15s]"} onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-2 px-1">
+          <b className="text-[13px] font-semibold">{title}</b><span className="text-[11px] text-t3">{count}</span>
+          <span className="flex-1" />
+          <TbButton icon="x" title="关闭" onClick={onClose} size={13} />
+        </div>
+        {children}
+        <div className="border-t-[0.5px] border-line pt-2 px-1 text-[11px] text-t3">{foot}</div>
+      </aside>
+    </>
+  );
+}

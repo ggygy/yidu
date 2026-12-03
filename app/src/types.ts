@@ -123,6 +123,8 @@ export interface Prefs {
   pin_default: boolean;
   direction: string;
   dict_fallback: boolean;
+  /** 查词来源顺序,逗号分隔;未列出 = 停用 */
+  dict_sources: string;
   price_per_mtok: number;
   custom_prompt: string | null; // null = 用内置默认(英文)
   theme_mode: "system" | "light" | "dark"; // v0.3:外观三态(Rust set_theme 权威)
@@ -155,7 +157,15 @@ export interface DictExample {
 
 export interface DictCard {
   schema_version: number;
-  source: string; // youdao | dictapi | model | miss
+  source: string; // youdao | bing | dictapi | mt | model | miss
+  /** 卡片对应的词头(词形还原后可能与点击的词不同) */
+  word: string;
+  /** 点击的原词形(与 word 不同时才有) */
+  surface: string;
+  /** 卡片仍是原词形,但词典表明它是某词的变形:建议的词头 */
+  lemma_hint: string;
+  /** 机器翻译给的一句译文 */
+  mt: string;
   phonetic_us: string;
   phonetic_uk: string;
   senses: DictSense[];
@@ -172,12 +182,21 @@ export interface VocabEntry {
   source: string;
   created_at: number;
   examples: number;
+  /** 见过的词形,逗号分隔 */
+  forms: string;
+  due_at: number | null;
+}
+
+export interface VocabAdded {
+  id: number;
+  created: boolean;
 }
 
 /** 复习卡片(v0.6);评分三档,调度在 Rust srs.rs */
 export interface ReviewCard {
   entry_id: number;
   lemma: string;
+  forms: string;
   phonetic: string;
   definition: string;
   is_new: boolean; // 还没复习过(占每日新词额度)
@@ -229,6 +248,10 @@ export interface UsageRow {
   cached_tokens: number;
   /** 服务商没报 usage,按字数估算 */
   estimated?: boolean;
+  /** 送译字符数 */
+  chars: number;
+  /** 机翻引擎请求:显示字符而非 token */
+  engine: boolean;
 }
 
 export interface UsageReport {

@@ -7,6 +7,9 @@ mod db;
 mod dict;
 mod flow;
 mod keychain;
+mod lemma;
+mod mdguess;
+mod mt;
 mod native;
 mod ocr;
 mod permissions;
@@ -17,6 +20,7 @@ mod srs;
 mod sse;
 mod translate;
 mod validate;
+mod vocab_export;
 
 use anyhow::Result;
 use std::sync::atomic::AtomicU64;
@@ -377,9 +381,12 @@ pub fn run() {
             commands::reset_block,
             commands::lookup_word,
             commands::vocab_add,
+            commands::vocab_update,
             commands::vocab_list,
             commands::vocab_examples,
             commands::vocab_delete,
+            commands::vocab_export,
+            commands::reveal_path,
             commands::glossary_list,
             commands::glossary_add,
             commands::glossary_set_enabled,

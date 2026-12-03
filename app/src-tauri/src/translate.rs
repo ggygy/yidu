@@ -194,7 +194,7 @@ async fn run_inner(app: &tauri::AppHandle, req: &TranslateRequest, channel: &Eve
         let has_key = tauri::async_runtime::spawn_blocking(move || crate::keychain::has_key(pid))
             .await
             .map_err(|e| anyhow!("keychain 任务异常: {e}"))?;
-        if prov_row.kind == "openai_compatible" && !has_key {
+        if providers::requires_key(&prov_row.kind, &prov_row.model) && !has_key {
             return Err(anyhow!("Provider「{}」尚未配置 API Key:请打开设置填入", prov_row.name));
         }
     }
@@ -217,6 +217,9 @@ async fn run_inner(app: &tauri::AppHandle, req: &TranslateRequest, channel: &Eve
                 format!("```json\n{}\n```", req.text.trim())
             } else if plain {
                 blocks::plain_to_markdown(&req.text)
+            } else if req.format.as_deref() == Some("md") {
+                // 用户明确选了 Markdown:把粘贴来的纯文本结构(表格 / 列表 / 标题 / 代码 / PDF 断行)尽量还原
+                crate::mdguess::guess_markdown(&req.text)
             } else {
                 req.text.clone()
             };
@@ -242,6 +245,17 @@ async fn run_inner(app: &tauri::AppHandle, req: &TranslateRequest, channel: &Eve
         .map(|(i, _)| i)
         .collect();
     if pending.is_empty() {
+        let _ = channel.send(StreamEvent::Done { article_id });
+        return Ok(());
+    }
+
+    // 机翻引擎(微软 / Google / DeepL):不走模型协议,按片段批量翻译
+    if crate::mt::is_mt(&prov_row.kind) {
+        let plain = db.get_article(article_id).map(|(a, _)| a.kind == "plain").unwrap_or(false);
+        let job = MtJob { db: &db, row: &prov_row, article_id, plain, direction: &req.direction, terms: &terms, channel, cancel: &cancelled };
+        job.run(&all_blocks, &pending).await?;
+        db.touch_article(article_id)?;
+        let _ = app.emit("library-changed", ());
         let _ = channel.send(StreamEvent::Done { article_id });
         return Ok(());
     }
@@ -361,6 +375,174 @@ async fn run_inner(app: &tauri::AppHandle, req: &TranslateRequest, channel: &Eve
     }
     let _ = channel.send(StreamEvent::Done { article_id });
     Ok(())
+}
+
+// ---------- 机翻引擎管线 ----------
+
+/// 机翻:块 → 片段(segment.rs)→ 按引擎上限组请求、3 路并发 → 逆转回 Markdown → 结构签名校验 → 逐块落库上屏。
+/// 没有 token,用量表记字符数(batch_chars),SessionMetrics 的 model 写引擎名。
+struct MtJob<'a> {
+    db: &'a Db,
+    row: &'a ProviderRow,
+    article_id: i64,
+    plain: bool,
+    direction: &'a str,
+    terms: &'a [(String, String)],
+    channel: &'a EventSink,
+    cancel: &'a CancelCheck,
+}
+
+/// 一次机翻会话里各组共享的只读上下文
+struct MtGroupCtx<'a> {
+    engine: &'a dyn crate::mt::MtEngine,
+    prepared: &'a [(usize, crate::mt::segment::Prepared)],
+    all_blocks: &'a [BlockRow],
+    metrics: &'a std::sync::Mutex<SessionMetrics>,
+    from: Option<&'a str>,
+    to: &'a str,
+    html: bool,
+    max_n: usize,
+    max_chars: usize,
+    t0: Instant,
+}
+
+/// 同时在途的机翻请求组数
+const MT_CONCURRENCY: usize = 3;
+
+impl MtJob<'_> {
+    async fn run(&self, all_blocks: &[BlockRow], pending: &[usize]) -> Result<()> {
+        let row = self.row.clone();
+        let engine = tauri::async_runtime::spawn_blocking(move || crate::mt::build(&row))
+            .await
+            .map_err(|e| anyhow!("引擎初始化异常: {e}"))??;
+        let (from, to) = crate::mt::split_direction(self.direction);
+        // 语言不支持(自定义语言等)提前报清楚
+        crate::mt::lang_code(&self.row.kind, &to, true)?;
+        if let Some(f) = &from {
+            crate::mt::lang_code(&self.row.kind, f, false)?;
+        }
+        let html = engine.html();
+        let (max_n, max_chars) = engine.limits();
+        let rules: Vec<(regex::Regex, String, String)> = self
+            .terms
+            .iter()
+            .filter_map(|(t, tr)| regex::Regex::new(&format!(r"(?i)\b{}\b", regex::escape(t))).ok().map(|re| (re, t.clone(), tr.clone())))
+            .collect();
+        let prepared: Vec<(usize, crate::mt::segment::Prepared)> =
+            pending.iter().map(|&i| (i, crate::mt::segment::prepare(&all_blocks[i].src, html, &rules))).collect();
+
+        // 组:连续的块装进一组,直到片段数 / 字符数到上限(单块超限自成一组,组内再分请求)
+        let mut groups: Vec<Vec<usize>> = Vec::new(); // prepared 下标
+        let (mut n, mut chars) = (0usize, 0usize);
+        for (k, (_, p)) in prepared.iter().enumerate() {
+            let pn = p.segments.len();
+            let pc: usize = p.segments.iter().map(|s| s.chars().count()).sum();
+            if groups.is_empty() || n + pn > max_n || chars + pc > max_chars {
+                groups.push(Vec::new());
+                n = 0;
+                chars = 0;
+            }
+            groups.last_mut().unwrap().push(k);
+            n += pn;
+            chars += pc;
+        }
+
+        let t0 = Instant::now();
+        let metrics = std::sync::Mutex::new(SessionMetrics {
+            model: self.row.name.clone(),
+            batches: groups.len() as i64,
+            blocks: pending.len() as i64,
+            ..Default::default()
+        });
+        let _ = self.channel.send(StreamEvent::Phase { phase: "gen".into() });
+
+        use futures_util::stream::{self, StreamExt};
+        let ctx = MtGroupCtx { engine: &*engine, prepared: &prepared, all_blocks, metrics: &metrics, from: from.as_deref(), to: to.as_str(), html, max_n, max_chars, t0 };
+        // 装箱:async 闭包里借用的高阶生命周期推断不出 Send(tauri spawn 要求),逐个装箱规避
+        type GroupFut<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'f>>;
+        let jobs: Vec<GroupFut<'_>> = groups.iter().map(|g| Box::pin(self.run_group(&ctx, g)) as GroupFut<'_>).collect();
+        let mut running = stream::iter(jobs).buffer_unordered(MT_CONCURRENCY);
+        let mut failure: Option<anyhow::Error> = None;
+        while let Some(r) = running.next().await {
+            if let Err(e) = r {
+                failure = Some(e);
+                break;
+            }
+        }
+        drop(running);
+        let mut m = metrics.into_inner().unwrap();
+        m.total_ms = t0.elapsed().as_millis() as i64;
+        m.cancelled = (self.cancel)();
+        let _ = self.channel.send(StreamEvent::Metrics(m));
+        match failure {
+            Some(e) => Err(anyhow!("{}翻译失败:{e}", self.row.name)),
+            None => Ok(()),
+        }
+    }
+
+    async fn run_group(&self, c: &MtGroupCtx<'_>, g: &[usize]) -> Result<()> {
+        if (self.cancel)() {
+            return Ok(());
+        }
+        let texts: Vec<String> = g.iter().flat_map(|&k| c.prepared[k].1.segments.iter().cloned()).collect();
+        let mut out: Vec<String> = Vec::with_capacity(texts.len());
+        for idx in crate::mt::pack(&texts, c.max_n, c.max_chars) {
+            let part: Vec<String> = idx.iter().map(|&i| texts[i].clone()).collect();
+            let started = Instant::now();
+            let res = c.engine.translate(&part, c.from, c.to).await?;
+            let ms = started.elapsed().as_millis() as i64;
+            let _ = self.db.insert_usage(&UsageRecord {
+                provider_id: self.row.id,
+                article_id: Some(self.article_id),
+                kind: "translate".into(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                latency_ms: ms,
+                ttft_ms: Some(ms),
+                first_block_ms: None,
+                first_byte_ms: None,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
+                batch_blocks: g.len() as i64,
+                batch_chars: part.iter().map(|s| s.chars().count() as i64).sum(),
+                model: self.row.name.clone(),
+                sig_retry: 0,
+                estimated: false,
+                hedged: false,
+            });
+            c.metrics.lock().unwrap().requests += 1;
+            out.extend(res);
+        }
+        if (self.cancel)() {
+            return Ok(());
+        }
+        let mut off = 0;
+        for &k in g {
+            let (gi, p) = &c.prepared[k];
+            let n = p.segments.len();
+            let text = p.finish(&out[off..off + n], c.html);
+            off += n;
+            self.finish_block(*gi, &c.all_blocks[*gi].src, text, &p.hits);
+            let mut m = c.metrics.lock().unwrap();
+            let ms = c.t0.elapsed().as_millis() as i64;
+            m.first_block_ms.get_or_insert(ms);
+            m.ttft_ms.get_or_insert(ms);
+            m.last_content_ms = Some(ms);
+        }
+        Ok(())
+    }
+
+    fn finish_block(&self, gi: usize, src: &str, text: String, hits: &[(String, String)]) {
+        let diffs = if self.plain { validate::structure_diff_relaxed(src, &text) } else { validate::structure_diff(src, &text) };
+        let warn = if diffs.is_empty() { String::new() } else { validate::diff_summary_zh(&diffs) };
+        let terms_json = if hits.is_empty() { String::new() } else { serde_json::to_string(hits).unwrap_or_default() };
+        let _ = self.db.update_block(self.article_id, gi, &text, "done");
+        let _ = self.db.update_block_warn(self.article_id, gi, &warn);
+        if !terms_json.is_empty() {
+            let _ = self.db.update_block_terms(self.article_id, gi, &terms_json);
+        }
+        let _ = self.channel.send(StreamEvent::Block { idx: gi, text, terms: terms_json, format_warn: warn });
+    }
 }
 
 /// 连续对话模式(「缓存优先」):整篇文章作为一段对话,每批 = 一轮 user / assistant;

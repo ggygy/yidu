@@ -6,16 +6,59 @@ import remarkGfm from "remark-gfm";
 import { sanitizeHtml } from "./blocks";
 import type { BlockKind } from "./types";
 
-export type WordHandler = (w: string, x: number, y: number) => void;
+/** ctx.sentence:点击处所在的那一句(块内按句切分);ctx.surface:原文里的词形(未小写) */
+export type WordCtx = { surface: string; sentence?: string };
+export type WordHandler = (w: string, x: number, y: number, ctx?: WordCtx) => void;
 export type TermHit = { from: string; to: string };
 export type TermHandler = (t: TermHit, x: number, y: number) => void;
 
-// 纯文本切词:英文词加 span.w 可点(沿用原型交互)
+// 英文词:字母开头,允许内部撇号(don't)与连字符(well-known)
+const WORD_RE = /[A-Za-z]+(?:['’][A-Za-z]+)*(?:-[A-Za-z]+)*/;
+// 's 是缩写而非所有格的代词(it's = it is),保留整体
+const S_CONTRACTION = new Set(["it", "that", "what", "there", "here", "he", "she", "who", "let", "where", "how"]);
+
+/** 从点击的 token 里取出可查的词:去标点、统一撇号、去所有格 's、小写;取不到返回 null */
+export function wordOf(tok: string): string | null {
+  const m = tok.match(WORD_RE);
+  if (!m) return null;
+  let w = m[0].replace(/’/g, "'");
+  const poss = w.match(/^(.+)'s$/i);
+  if (poss && !S_CONTRACTION.has(poss[1].toLowerCase())) w = poss[1];
+  w = w.replace(/'$/, "").toLowerCase();
+  return w.length > 1 ? w : null;
+}
+
+const BLOCK_SEL = "p,li,td,th,h1,h2,h3,h4,h5,h6,blockquote";
+
+/** 点击处所在的句子:块文本按 Intl.Segmenter 切句,取包含该 token 偏移的那一句(≤300 字) */
+function sentenceAt(el: HTMLElement): string | undefined {
+  const block = el.closest(BLOCK_SEL);
+  if (!block) return undefined;
+  const full = block.textContent ?? "";
+  let offset = 0;
+  try {
+    const r = document.createRange();
+    r.setStart(block, 0);
+    r.setEnd(el, 0);
+    offset = r.toString().length;
+  } catch { /* 取不到偏移就按块首 */ }
+  let sentence = full;
+  const Seg = (Intl as unknown as { Segmenter?: new (l: string, o: { granularity: string }) => { segment: (s: string) => Iterable<{ segment: string; index: number }> } }).Segmenter;
+  if (Seg) {
+    for (const s of new Seg("en", { granularity: "sentence" }).segment(full)) {
+      if (offset >= s.index && offset < s.index + s.segment.length) { sentence = s.segment; break; }
+    }
+  }
+  sentence = sentence.replace(/\s+/g, " ").trim();
+  return sentence ? sentence.slice(0, 300) : undefined;
+}
+
+// 纯文本切词:英文词加 span.w 可点(沿用原型交互)。链接内:普通点击照常打开,⌥/Alt+点击查词
 function WordText({ text, onWord }: { text: string; onWord?: WordHandler }) {
   const parts = useMemo(
     () =>
       text.split(/(\s+)/).map((tok, i) =>
-        /^\s+$/.test(tok) ? (
+        /^\s+$/.test(tok) || !tok ? (
           <span key={i}>{tok}</span>
         ) : (
           <span
@@ -25,9 +68,14 @@ function WordText({ text, onWord }: { text: string; onWord?: WordHandler }) {
               if (!onWord) return;
               const sel = window.getSelection();
               if (sel && sel.toString()) return; // 拖选文本时不弹查词卡
+              const el = e.currentTarget as HTMLElement;
+              if (el.closest("a") && !e.altKey) return; // 链接:让点击照常生效
+              const w = wordOf(tok);
+              if (!w) return;
               e.stopPropagation();
-              const clean = tok.replace(/[^A-Za-z-]/g, "").toLowerCase();
-              if (clean.length > 1) onWord(clean, e.clientX, e.clientY);
+              e.preventDefault();
+              const surface = (tok.match(WORD_RE)?.[0] ?? w).replace(/’/g, "'");
+              onWord(w, e.clientX, e.clientY, { surface, sentence: sentenceAt(el) });
             }}
           >
             {tok}
@@ -85,6 +133,17 @@ function clickableComponents(onWord?: WordHandler, termHits?: TermHit[], onTerm?
     li: wrap("li"),
     td: wrap("td"),
     th: wrap("th"),
+    // 行内强调 / 链接 / 标题里的词也可点(此前只包 p/li/td/th 的直接文本子节点)
+    strong: wrap("strong"),
+    em: wrap("em"),
+    del: wrap("del"),
+    a: wrap("a"),
+    h1: wrap("h1"),
+    h2: wrap("h2"),
+    h3: wrap("h3"),
+    h4: wrap("h4"),
+    h5: wrap("h5"),
+    h6: wrap("h6"),
     table: TableWrap,
   };
 }

@@ -38,6 +38,7 @@ Label: wayfinder:map
 - [验证环境准备](issues/10-api-keys-env.md): 用户提供 DeepSeek key(**仅测试**,存 `proto/.env.local` 不入文档);`deepseek-chat` 流式跑通;Ollama 本地未装 → spec 标「用户自备、未验证」。
 - [翻译协议实测](issues/06-translation-protocol.md 附录): `<s>/<t>` 协议在 DeepSeek 实测两组 PASS(3 块批/10 块上限批:块数·id·URL·术语全对、零标签外文本;首 token ~0.7s、首块 ~0.9s、整批 ~1.6s);脚本 `proto/scripts/protocol-test.mjs`;四级修复梯度保留为防御性设计。
 - [撰写并定稿 spec](issues/11-write-spec.md): `spec.md` 十节定稿(2026-11-14 用户确认):P0 功能清单(浮窗/主窗/Provider/查词通道)/技术栈/管线含实测数据/数据模型/v3 视觉交互基准/非目标/P1/P2/风险;**地图终点到达**。
+- 查词/生词本修整 + 机翻引擎(2026-12-03,v0.7):查词来源链可配置(有道/必应/Free Dictionary/机翻/模型,按 (word, source) 缓存);词形还原(running → run,forms 累积);例句取所在句;生词本搜索/筛选/排序/改释义/CSV·Anki 导出;**微软(Bing)/ Google / DeepL 作为与大模型并列的翻译 Provider**(免密钥 + 可选官方密钥 + DeepLX),整篇翻译经 `mt/segment.rs` Markdown↔受控 HTML;见 spec §2.2–2.4。接口实测见 [调研 14](../research/14-mt-engines.md):必应词典改抓网页(JSON 接口已下线)、Google 免费改 HTML 批量;微软免费授权接口在实测网络下 404,**reqwest 在家用宽带下的复测仍待做**(§八)。
 
 ## Not yet specified
 

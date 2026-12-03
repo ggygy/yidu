@@ -36,7 +36,9 @@
 
 - **沉浸阅读**(视觉基准 v3 G1):无侧栏无工具栏;顶栏(文章库 ⌘K / 文章名 / 设置)+ 底部悬浮胶囊(三视图切换/术语/生词计数/Provider/重译)+ 顶部发丝进度条。
 - **三视图**:双语对照(默认)/ 分栏(左原文右译文)/ 纯译文(单块可展开原文)。
-- **点词查词**(G1b):点任意英文词 → 查词卡(音标/释义/本文例句/加入生词本),走 §2.4 通道;例句取自所在块,可跳源。
+- **点词查词**(G1b):点任意英文词 → 查词卡(音标/释义/本文例句/加入生词本),走 §2.4 通道。加粗/斜体/标题/链接里的词同样可点(链接内 ⌥+点击查词,单击仍跳转);`don't` 等缩略整体保留、所有格 `'s` 去掉。**例句取点击处所在的那一句**(`Intl.Segmenter` 断句,≤300 字),不再是整段。
+- **词形还原**(v0.7):点 `running` 查到的是 `run`,卡头显示 `running → run`(点原词形可切回);依据依次为有道释义里的「X 的过去式/复数…」标记、不规则词形表、后缀规则 + 词典命中验证。存入生词本的是词元,见过的词形累积在 `forms`,复习挖空与生词本高亮都覆盖这些词形。
+- **生词本**(v0.7):搜索(词/词形/释义)、按来源与到期筛选、最新/A–Z/到期排序;展开一行即内嵌查词卡 + 本文例句(词形高亮),可手改释义(来源记为「手动」);重复收藏不覆盖已有释义,只补例句(≤5)与词形;导出 **CSV** 与 **Anki 文本**(制表符分隔、`#html:true`)到「下载」目录。复习卡无本文例句时用词典例句兜底。
 - **术语命中标记**:术语块左竖条 + chip(`hydration → 水合`),被自动替换的术语同样标记、可手改。
 - **文章库滑出层 ⌘K**(G2):搜索、扁平列表、置顶、新建入口;底部术语库/生词本入口(两页为简单列表,实现期按 v3 语言设计,不另出稿)。
 - **全屏新建翻译 ⌘N**(G3):书写区 + 拖入/导入 .md/.txt + 底部胶囊(字数/方向/导入/翻译 ⌘↩)。
@@ -52,11 +54,20 @@
 - Ollama:模型发现/拉取进度/健康检查全进 P0;**每请求显式 `num_ctx`**(默认 4096 是静默截断源);走原生 `/api/*`(NDJSON)。
 - 本地 usage 累计(tokens/请求数)+ 手填单价估算成本;代理环境变量透传。
 - Provider 层全在 **Rust 侧**(trait + OpenAiCompatible/Ollama 两实现);不走前端 plugin-http(scope 白名单与 BYOK 冲突)。
+- **机器翻译引擎**(v0.7):**微软翻译(Bing)/ Google 翻译 / DeepL** 作为与大模型并列的 Provider(同一张 providers 表,`kind = microsoft|google|deepl`,`model` 存接入方式):
+  - 接入方式:`free` 免密钥(微软 = Edge 内置翻译的匿名令牌接口,**部分网络下授权接口返回 404**,失败后冷却 10 分钟;Google = gtx,可达性看网络,家用直连常需系统代理)/ `api` 官方 API + 自己的密钥(Azure Translator 可填区域、Google Cloud v2、DeepL API,`:fx` 结尾自动走 api-free)/ `deeplx` 自建 DeepLX 兼容地址。
+  - 整篇翻译不走 `<s>/<t>` 协议:`mt/segment.rs` 把每块拆成行/表格单元格,行内 Markdown 转受控 HTML(`<b>/<i>/<s>/<a>`,代码、图片、术语用 `translate="no"` 占位),Google 免费走 `translate_a/t?format=html` 多 q 批量;不支持 HTML 的 DeepLX 改用 `[[N]]` 占位;DeepL 用 `ignore_tags` 兜住占位;按引擎上限装包、并发 3,回译成 Markdown 后照常做结构校验(只告警不重试)。
+  - 只支持内置 8 语;自定义语言提示改用大模型。截图识别(OCR)只能选大模型。用量页对机翻请求显示「字符」而非 token。
 
 ### 2.4 单词查词通道(2026-11-14 定案)
 
 - **单词级查词走免费词典接口;段落/句子翻译一律走模型**(取代早期「Provider 顺带生成释义」)。
 - 回落链(实测定案):**有道 jsonapi → dictionaryapi.dev → 当前 Provider 兜底(可关)**。Google gtx 国内直连不可达、aidemo.youdao 411 限频且纯 MT——双双剔除。
+- **v0.7 改为可配置来源链**(设置 › 翻译 › 查词来源,可开关、可排序;偏好键 `dict_sources`),默认 `有道 → 必应词典 → Free Dictionary → 机器翻译 → 模型`:
+  - 必应词典(抓 `cn.bing.com/dict/search` 页面的 `.qdef` 区块,免密钥;v6 JSON 接口已下线;义项里的「“go”的过去式」同样用于词形还原);机器翻译 = 当前/首个机翻引擎,没有则用免费微软(微软走 `/dictionary/lookup` 拿带词性的译法,Google gtx 带 `dt=bd` 词典并给出原形);模型只在存在大模型 Provider 时参与。
+  - 母语非中文时跳过有道/必应(仅英→中),由 Free Dictionary 与机翻/模型(译到母语)承担。
+  - 查词卡上有来源条,可单独切换某个来源重查。旧的「点词查词兜底」开关关闭 = 来源链去掉「模型」。
+  - 缓存改为 **按 (word, source) 分键**:词典来源永久,机翻/模型 7 天软过期,miss 24h;网络错误不写负缓存。
 - 有道要点:无 UA/Referer 校验、130~370ms、30+ 连发零限频;miss 信号 = `isHasSimpleDict:"0"` + 149B 空壳(HTTP 仍 200);必开 gzip(614KB→1.7KB)。
 - `dict_cache(word UNIQUE, payload, fetched_at)`:payload 存**解析后归一化 JSON**(1~3KB:schema_version/source/phonetic/senses/examples);正常命中永不过期;`source:"miss"` 负缓存 24h。
 - Rust 独立 Client:`connect_timeout(3s)+timeout(8s)+gzip(true)`(防黑洞路由挂 75s)、Semaphore(4) 并发限流 + in-flight 去重;任何网络错误映射为该级 miss 直落下一级;离线时自然落本地 Ollama,缓存离线可用。
@@ -97,10 +108,10 @@
 |---|---|
 | articles | 扁平列表+搜索+置顶;**快捷窗翻译自动入库** |
 | blocks | 块模型字段;trans_status 含 streaming 支撑断点续译 |
-| vocab_entries | 生词按**词元去重**;增 `phonetic`、`source(dict|model|manual)` |
+| vocab_entries | 生词按**词元去重**;增 `phonetic`、`source`(查词来源 youdao/bing/dictapi/mt/model,或 manual)、`forms`(见过的词形,v12) |
 | vocab_examples | 例句取自原文块,每词条累积 ≤5,可跳源 |
 | glossary | 术语库全局一张 |
-| **dict_cache** | §2.4;归一化 payload + miss 负缓存 |
+| **dict_cache** | §2.4;`PRIMARY KEY(word, source)`(v12 重建),归一化 payload + 分来源 TTL |
 | review_state | P1 SRS 预留 |
 | providers | 配置(不含 key) |
 | usage_log | 本地用量统计 |
@@ -127,7 +138,7 @@ Windows/Linux 正式适配(仅不阻断);云同步/账号/多端/协作;自建�
 
 ## 9. P2 路线图
 
-区域截图遮罩(快捷键框选 OCR)/ 改译文存翻译记忆 / 自动关键词提取 / Anki 导出 / md 导出 / 批量与文件夹翻译。
+区域截图遮罩(快捷键框选 OCR)/ 改译文存翻译记忆 / 自动关键词提取 / ~~Anki 导出~~(v0.7 已做,见 §2.2 生词本) / md 导出 / 批量与文件夹翻译。
 
 ## 10. 风险与开放问题
 
