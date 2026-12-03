@@ -45,6 +45,10 @@ for (const arch of ["arm64", "x86_64"]) {
     "-module-name", "YiduWidget",
     "-framework", "WidgetKit",
     "-framework", "SwiftUI",
+    // 扩展的入口必须是 Foundation 的 NSExtensionMain(Xcode 对 app-extension 目标默认这么链接):
+    // 它先初始化扩展运行时,再调到 Swift 的 @main。直接以 Swift main 为入口时,
+    // WidgetKit 启动即在 ExtensionFoundation 里 brk 崩溃(_EXRunningExtension._shared),小组件库里看不到。
+    "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
     ...sources,
     "-o", bin,
   ]);
@@ -53,6 +57,12 @@ for (const arch of ["arm64", "x86_64"]) {
 const exe = join(appex, "Contents", "MacOS", "YiduWidget");
 run("lipo", ["-create", ...slices, "-output", exe]);
 for (const s of slices) rmSync(s, { force: true });
+// 防回归:入口没链到 NSExtensionMain 的扩展能签名能打包,但系统一启动就崩
+for (const arch of ["arm64", "x86_64"]) {
+  if (!capture("nm", ["-u", "-arch", arch, exe]).split("\n").some((l) => l.trim() === "_NSExtensionMain")) {
+    throw new Error(`[widget] ${arch} 切片未以 _NSExtensionMain 为入口`);
+  }
+}
 
 writeFileSync(
   join(appex, "Contents", "Info.plist"),
